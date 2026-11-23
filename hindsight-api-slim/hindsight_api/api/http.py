@@ -19,17 +19,19 @@ import uuid
 from collections.abc import Awaitable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from enum import StrEnum
 from types import FrameType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from urllib.parse import quote, unquote
 
 import orjson
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
-from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from hindsight_api.api.admission import AdmissionAbandoned, AdmissionRejected, build_controller_from_config
+from hindsight_api.api.content_disposition import content_disposition
 from hindsight_api.api.disconnect import ClientDisconnectCancellationMiddleware, get_scope_cancellation_token
+from hindsight_api.api.gzip_offload import OffloadingGZipMiddleware
 from hindsight_api.api.observability import HttpObservabilityMiddleware
 from hindsight_api.api.passthrough_headers import collect_passthrough_headers
 from hindsight_api.api.unknown_params import UnknownParamsRoute, use_unknown_params_routes
@@ -44,6 +46,7 @@ from hindsight_api.engine.audit import (
 )
 from hindsight_api.engine.document_history import DocumentHistoryResponse
 from hindsight_api.engine.llm_trace import LLMCallType, LLMRequestListResponse, LLMRequestStatsResponse, LLMStatsSplit
+from hindsight_api.engine.observation_tree import TreeFolder
 from hindsight_api.extensions import AuthenticationError, PrecheckContext, PrecheckOperation
 
 
@@ -196,10 +199,11 @@ from hindsight_api.engine.bank_templates import (
     validate_bank_template,
 )
 from hindsight_api.engine.embeddings import is_embedding_model_mismatch
+from hindsight_api.engine.llm_interface import ProviderContentPolicyError
 from hindsight_api.engine.memories.base import StoreWriteUnavailable
 from hindsight_api.engine.memory_engine import (
     KEEP_PARENT,
-    KnowledgeTagFilter,
+    PageTagFilter,
     RetainOperationConflictError,
     VisionNotSupportedError,
 )
@@ -297,10 +301,12 @@ logger = logging.getLogger(__name__)
 def _internal_error(exc: Exception, where: str) -> HTTPException:
     """Log an unhandled handler exception with its traceback, and map it to a 500.
 
-    Three failures keep their own status instead: a validator rejection (the
+    Four failures keep their own status instead: a validator rejection (the
     validator's code — routes that forgot to catch it used to answer 500, #5448),
-    a store that shed the request (503), and client text the database cannot
-    store, such as a NUL byte (400 — every route answered 500 for it, #6231).
+    a store that shed the request (503), client text the database cannot
+    store, such as a NUL byte (400 — every route answered 500 for it, #6231),
+    and content the LLM provider refused on policy grounds (422, logged as a
+    warning: the caller's content, not a server fault).
 
     Every route's catch-all used to do this inline — 72 byte-identical copies of
     the same four lines, plus seven near-copies that logged the traceback without
@@ -325,6 +331,10 @@ def _internal_error(exc: Exception, where: str) -> HTTPException:
     unstorable = _unstorable_text(exc)
     if unstorable is not None:
         return unstorable
+    refused = _content_refused(exc)
+    if refused is not None:
+        logger.warning(f"Content refused by the LLM provider in {where}, answering 422: {exc}")
+        return refused
     logger.error(f"Error in {where}: {exc}\n\nTraceback:\n{traceback.format_exc()}")
     return HTTPException(status_code=500, detail=str(exc))
 
@@ -358,9 +368,25 @@ def _unstorable_text(exc: BaseException) -> HTTPException | None:
     return None
 
 
+def _content_refused(exc: BaseException) -> HTTPException | None:
+    """The 422 for content the LLM provider refused on policy grounds, or None if that is not what failed.
+
+    A refusal is a deterministic verdict on the content the caller sent: the same input earns the same
+    refusal on every attempt (#3690). Answering it with a 500 tells a client the server is broken and
+    invites a retry that can only fail again, and it counts toward 5xx error-rate alerting, so one
+    caller sending refused content looks like an outage.
+
+    Walks the cause/context chain because the engine wraps the provider's error before a route sees it.
+    """
+    for cur in _exception_chain(exc):
+        if isinstance(cur, ProviderContentPolicyError):
+            return HTTPException(status_code=422, detail=str(cur))
+    return None
+
+
 def _expected_failure(exc: BaseException) -> HTTPException | None:
-    """The 503 or 400 for a failure that is not a server bug, for catch-alls that build their own 500."""
-    return _store_unavailable(exc) or _unstorable_text(exc)
+    """The 503, 400 or 422 for a failure that is not a server bug, for catch-alls that build their own 500."""
+    return _store_unavailable(exc) or _unstorable_text(exc) or _content_refused(exc)
 
 
 def _store_unavailable(exc: BaseException) -> HTTPException | None:
@@ -783,6 +809,62 @@ class EntityListItem(BaseModel):
     first_seen: str | None = None
     last_seen: str | None = None
     metadata: dict[str, Any] | None = None
+
+
+class ObservationTreeObservation(BaseModel):
+    """An observation as the observation tree lists it."""
+
+    id: str
+    text: str
+    proof_count: int = Field(description="How many source memories back it.")
+    occurred_start: datetime | None = None
+    occurred_end: datetime | None = None
+    mentioned_at: datetime | None = None
+    updated_at: datetime | None = None
+    tags: list[str]
+
+
+class ObservationTreeFileKind(StrEnum):
+    """What a observation-tree file is. A named enum, not a Literal: inline enums are named after
+    their field by the generated Rust client, and ``kind`` already names the page node enum
+    there (an inline ``kind`` here took the name and broke the CLI's ``Kind::Folder``)."""
+
+    INDEX = "index"
+    TOPIC = "topic"
+
+
+class ObservationTreeFile(BaseModel):
+    """A markdown file in the observation tree: a folder's index.md or one topic (an OKF concept)."""
+
+    path: str = Field(description="Path from the tree root, e.g. `gemma/vllm.md` or `gemma/index.md`.")
+    name: str
+    kind: ObservationTreeFileKind = Field(
+        description="`index`: a folder's overview (OKF's reserved `index.md`) and best-supported observations. `topic`: every observation in one topic."
+    )
+    title: str
+    observation_count: int = Field(description="Observations in the topic, or in the whole folder for an index.")
+    about: list[str] = Field(description="The entities that set this topic apart from its siblings.")
+    related: list[str] = Field(description="Paths of related topic files elsewhere in the tree.")
+    observations: list[ObservationTreeObservation] = Field(description="What the file lists, best-supported first.")
+    content: str = Field(description="The same file as markdown, with dates and source counts on every line.")
+
+
+class ObservationTreeFolder(BaseModel):
+    """A topic folder in the observation tree."""
+
+    path: str = Field(description="Path from the tree root; empty for the root.")
+    name: str
+    title: str = Field(description="Human-readable topic name.")
+    observation_count: int
+    folders: list["ObservationTreeFolder"]
+    files: list[ObservationTreeFile]
+
+
+def _observation_tree_json(tree: TreeFolder) -> str:
+    """The observation tree as the response body. Read straight off the engine's dataclasses: a
+    large bank's tree is megabytes of text, and ``dataclasses.asdict`` would deep-copy all of it
+    first."""
+    return ObservationTreeFolder.model_validate(tree, from_attributes=True).model_dump_json()
 
 
 class EntityListResponse(BaseModel):
@@ -1739,6 +1821,12 @@ class ReflectToolCall(BaseModel):
     )
     duration_ms: int = Field(description="Execution time in milliseconds")
     iteration: int = Field(default=0, description="Iteration number (1-based) when this tool was called")
+    # Epoch milliseconds overflow int32: without format int64 the Go client decodes into int32 and fails.
+    started_at_ms: int = Field(
+        default=0,
+        description="When the call started, in Unix epoch milliseconds",
+        json_schema_extra={"format": "int64"},
+    )
 
 
 class ReflectLLMCall(BaseModel):
@@ -1746,6 +1834,12 @@ class ReflectLLMCall(BaseModel):
 
     scope: str = Field(description="Call scope: agent_1, agent_2, final, etc.")
     duration_ms: int = Field(description="Execution time in milliseconds")
+    # Epoch milliseconds overflow int32: without format int64 the Go client decodes into int32 and fails.
+    started_at_ms: int = Field(
+        default=0,
+        description="When the call started, in Unix epoch milliseconds",
+        json_schema_extra={"format": "int64"},
+    )
 
 
 class ReflectBasedOn(BaseModel):
@@ -2137,7 +2231,7 @@ class CreateBankRequest(BaseModel):
         description=(
             "Toggle the keyword (BM25) retrieval arm during recall. Disabling leaves pure vector "
             "search: the arm is left out of the query entirely rather than filtered to nothing, so "
-            "none of its cost is paid. Also drops the keyword arm from knowledge-page search."
+            "none of its cost is paid. Also drops the keyword arm from page search."
         ),
     )
     enable_temporal_retrieval: bool | None = Field(
@@ -2250,6 +2344,20 @@ class BankConfigResponse(BaseModel):
         description="Fully resolved configuration with all hierarchical overrides applied (Python field names)"
     )
     overrides: dict[str, Any] = Field(description="Bank-specific configuration overrides only (Python field names)")
+
+    @model_validator(mode="after")
+    def _add_deprecated_page_trigger_key(self) -> "BankConfigResponse":
+        # Clients written before the rename read knowledge_page_default_trigger.
+        # Deprecated alias, remove in 2.x.
+        # Copies, so a cached resolved config is never mutated.
+        if "page_default_trigger" in self.config:
+            self.config = {**self.config, "knowledge_page_default_trigger": self.config["page_default_trigger"]}
+        if "page_default_trigger" in self.overrides:
+            self.overrides = {
+                **self.overrides,
+                "knowledge_page_default_trigger": self.overrides["page_default_trigger"],
+            }
+        return self
 
 
 class MemoryGraphNodeData(OpenRowModel):
@@ -3381,13 +3489,15 @@ class MentalModelResponse(BaseModel):
         ),
     )
     created_at: str | None = None
-    is_knowledge_page: bool | None = Field(
+    is_page: bool | None = Field(
         default=None,
         description=(
-            "True when this model holds a knowledge page's content rather than being a standalone "
+            "True when this model holds a page's content rather than being a standalone "
             "mental model. Set by the list and get endpoints."
         ),
     )
+    # deprecated-name: old spelling of is_page, always equal to it. Remove in 2.x.
+    is_knowledge_page: bool | None = Field(default=None, deprecated=True, description="Deprecated: use is_page.")
     reflect_response: dict | None = Field(
         default=None,
         description=(
@@ -3418,15 +3528,15 @@ class MentalModelListResponse(BaseModel):
 
 
 # =========================================================================
-# KNOWLEDGE BASE (folders + pages over mental models, rendered as markdown)
+# PAGES (folders + pages over mental models, rendered as markdown)
 # =========================================================================
 
 
-class KnowledgeNode(BaseModel):
-    """A node in the knowledge-base tree — a folder or a page.
+class PageNode(BaseModel):
+    """A node in the page tree — a folder or a page.
 
     Pages carry ``description``/``tags`` from their backing mental model. The
-    knowledge base is client-managed (CRUD); ``managed`` lets a client tag a node
+    pages is client-managed (CRUD); ``managed`` lets a client tag a node
     as system-owned vs. hand-authored.
     """
 
@@ -3463,13 +3573,13 @@ class KnowledgeNode(BaseModel):
         "sent. Absent on folders, which have no backing mental model, and on a page with no "
         "trigger stored.",
     )
-    children: list["KnowledgeNode"] = FieldWithDefault(list)
+    children: list["PageNode"] = FieldWithDefault(list)
 
 
-class KnowledgeTreeResponse(BaseModel):
-    """The knowledge base as a nested folder/page tree."""
+class PageTreeResponse(BaseModel):
+    """The pages as a nested folder/page tree."""
 
-    roots: list[KnowledgeNode]
+    roots: list[PageNode]
 
 
 class CreateFolderRequest(BaseModel):
@@ -3533,7 +3643,7 @@ class UpdateNodeRequest(BaseModel):
     )
 
 
-class CreateKnowledgePageResponse(BaseModel):
+class CreatePageResponse(BaseModel):
     """Result of creating a page: the node id, its mental model, and the refresh op."""
 
     page_id: str
@@ -3541,12 +3651,12 @@ class CreateKnowledgePageResponse(BaseModel):
     operation_id: str | None = None
 
 
-class KnowledgePageResponse(BaseModel):
-    """A knowledge page rendered as a markdown document."""
+class PageResponse(BaseModel):
+    """A page rendered as a markdown document."""
 
     id: str
     name: str
-    type: str = Field(description="Page type — from a `type:<x>` tag, else 'knowledge-page'.")
+    type: str = Field(description="Page type — from a `type:<x>` tag, else 'page'.")
     description: str | None = Field(default=None, description="The source query that rebuilds the page.")
     tags: list[str] = FieldWithDefault(list)
     timestamp: str | None = Field(default=None, description="Last refresh time (falls back to creation).")
@@ -3568,21 +3678,21 @@ class KnowledgePageResponse(BaseModel):
     )
 
 
-class KnowledgePageBundleFile(BaseModel):
+class PageBundleFile(BaseModel):
     """One file in a portable markdown bundle."""
 
     path: str
     content: str
 
 
-class KnowledgePageBundleResponse(BaseModel):
+class PageBundleResponse(BaseModel):
     """A portable markdown bundle — a flat set of markdown files (index + pages + logs)."""
 
-    files: list[KnowledgePageBundleFile]
+    files: list[PageBundleFile]
 
 
-class KnowledgePageSearchResult(BaseModel):
-    """One hybrid-search hit: a knowledge page and its fused relevance score."""
+class PageSearchResult(BaseModel):
+    """One hybrid-search hit: a page and its fused relevance score."""
 
     id: str
     name: str
@@ -3606,17 +3716,17 @@ class KnowledgePageSearchResult(BaseModel):
     updated_at: str | None = None
 
 
-class KnowledgePageSearchResponse(BaseModel):
-    """Ranked knowledge-page search results (BM25 + vector, RRF-fused)."""
+class PageSearchResponse(BaseModel):
+    """Ranked page search results (BM25 + vector, RRF-fused)."""
 
-    results: list[KnowledgePageSearchResult]
+    results: list[PageSearchResult]
     total: int
 
 
-def _knowledge_node_model(node: dict[str, Any]) -> KnowledgeNode:
-    """Project an engine node dict into a (childless) KnowledgeNode."""
+def _page_node_model(node: dict[str, Any]) -> PageNode:
+    """Project an engine node dict into a (childless) PageNode."""
     is_page = node.get("kind") == "page"
-    return KnowledgeNode(
+    return PageNode(
         id=node["id"],
         kind=node["kind"],
         name=node["name"],
@@ -3632,7 +3742,7 @@ def _knowledge_node_model(node: dict[str, Any]) -> KnowledgeNode:
     )
 
 
-def _knowledge_tag_filter(
+def _page_tag_filter(
     tags: list[str] | None = Query(
         None,
         description="Only return pages carrying these tags (matched per `tags_match`, like recall).",
@@ -3648,17 +3758,17 @@ def _knowledge_tag_filter(
         '`[{"or":[{"tags":["user:kate"],"match":"all_strict"},{"tags":["team"]}]}]`. '
         "Top-level groups are AND-ed, and AND-ed with `tags`.",
     ),
-) -> KnowledgeTagFilter:
-    """Query-string tag filter shared by the knowledge-base tree and search. Unlike the
+) -> PageTagFilter:
+    """Query-string tag filter shared by the page tree and search. Unlike the
     entity routes, ``tags`` and ``tag_groups`` may be combined here (AND-ed)."""
     groups = _decode_tag_groups_query(tag_groups)
-    return KnowledgeTagFilter(tags=tags or None, tags_match=tags_match, tag_groups=groups)
+    return PageTagFilter(tags=tags or None, tags_match=tags_match, tag_groups=groups)
 
 
-def _build_knowledge_tree(nodes: list[dict[str, Any]]) -> list[KnowledgeNode]:
+def _build_page_tree(nodes: list[dict[str, Any]]) -> list[PageNode]:
     """Assemble the flat node list into a nested tree of roots."""
-    models = {n["id"]: _knowledge_node_model(n) for n in nodes}
-    roots: list[KnowledgeNode] = []
+    models = {n["id"]: _page_node_model(n) for n in nodes}
+    roots: list[PageNode] = []
     for node in nodes:
         model = models[node["id"]]
         parent_id = node.get("parent_id")
@@ -3669,10 +3779,10 @@ def _build_knowledge_tree(nodes: list[dict[str, Any]]) -> list[KnowledgeNode]:
     return roots
 
 
-def _knowledge_page_response(node: dict[str, Any]) -> KnowledgePageResponse:
+def _page_response(node: dict[str, Any]) -> PageResponse:
     """Project a page node (with merged mental-model content) into a markdown document."""
     page = page_markdown.page_type(node.get("tags"))
-    return KnowledgePageResponse(
+    return PageResponse(
         id=node["id"],
         name=node["name"],
         type=page.type,
@@ -4065,6 +4175,7 @@ class FeaturesInfo(BaseModel):
     file_upload_api: bool = Field(description="Whether file upload/conversion API is enabled")
     document_export_api: bool = Field(description="Whether the document export endpoint is enabled")
     document_import_api: bool = Field(description="Whether the document import endpoint is enabled")
+    knowledge_banks: bool = Field(default=False, description="Whether knowledge banks are enabled")
     audit_log: bool = Field(description="Whether audit logging is enabled by default (overridable per bank)")
     llm_trace: bool = Field(description="Whether per-bank LLM request tracing is enabled")
     store_document_text: bool = Field(
@@ -4088,6 +4199,7 @@ class VersionResponse(BaseModel):
                     "file_upload_api": True,
                     "document_export_api": True,
                     "document_import_api": True,
+                    "knowledge_banks": False,
                     "audit_log": False,
                     "llm_trace": False,
                     "store_document_text": True,
@@ -4115,7 +4227,7 @@ class CreateWebhookRequest(BaseModel):
     secret: str | None = Field(default=None, description="HMAC-SHA256 signing secret (optional)")
     event_types: list[str] = Field(
         default=["consolidation.completed"],
-        description="List of event types to deliver. Supported: 'retain.completed', 'consolidation.completed', 'memory_defense.triggered'.",
+        description="List of event types to deliver. Supported: 'retain.completed', 'consolidation.completed', 'memory_defense.triggered', 'mental_model.refreshed'.",
     )
     enabled: bool = Field(default=True, description="Whether this webhook is active")
     http_config: WebhookHttpConfig = Field(
@@ -4558,7 +4670,7 @@ def create_app(
     # A negative floor drops the middleware entirely.
     gzip_min_size = get_config().gzip_min_size
     if gzip_min_size >= 0:
-        app.add_middleware(GZipMiddleware, minimum_size=gzip_min_size)
+        app.add_middleware(OffloadingGZipMiddleware, minimum_size=gzip_min_size)
 
     # ---------------------------------------------------------------------------
     # Patch OpenAPI schema: align ValidationError with Pydantic v2 error format
@@ -4779,6 +4891,10 @@ def _register_routes(app: FastAPI):
         )
 
     app.state.resolve_bank_alias = _resolve_bank_alias
+
+    from hindsight_api.knowledge.routes import build_router as _build_knowledge_router
+
+    app.include_router(_build_knowledge_router(get_request_context))
 
     def admit_for(operation: PrecheckOperation):
         """Build a FastAPI dependency that holds an admission permit for the request.
@@ -5004,6 +5120,7 @@ def _register_routes(app: FastAPI):
                 file_upload_api=config.enable_file_upload_api,
                 document_export_api=config.enable_document_export_api,
                 document_import_api=config.enable_document_import_api,
+                knowledge_banks=config.enable_kb,
                 audit_log=config.audit_log_enabled,
                 llm_trace=config.llm_trace_enabled,
                 store_document_text=config.store_document_text,
@@ -5821,11 +5938,15 @@ def _register_routes(app: FastAPI):
                         input=tc.input,
                         output=tc.output if include_output else None,
                         duration_ms=tc.duration_ms,
+                        started_at_ms=tc.started_at_ms,
                         iteration=tc.iteration,
                     )
                     for tc in core_result.tool_trace
                 ]
-                llm_calls = [ReflectLLMCall(scope=lc.scope, duration_ms=lc.duration_ms) for lc in core_result.llm_trace]
+                llm_calls = [
+                    ReflectLLMCall(scope=lc.scope, duration_ms=lc.duration_ms, started_at_ms=lc.started_at_ms)
+                    for lc in core_result.llm_trace
+                ]
                 trace_result = ReflectTrace(
                     tool_calls=tool_calls,
                     llm_calls=llm_calls,
@@ -6086,6 +6207,54 @@ def _register_routes(app: FastAPI):
             raise _internal_error(e, f"/v1/default/banks/{bank_id}/entities")
 
     @app.get(
+        "/v1/default/banks/{bank_id}/observations/tree",
+        response_model=ObservationTreeFolder,
+        summary="Get the observation tree",
+        description=(
+            "The bank's observations, everything it has learned, as a bundle of markdown files an agent can list, read and grep "
+            "like any folder, or that can be exported and mounted. Observations are grouped by the entities they "
+            "are about into a bounded tree of topics: each topic is one file listing every observation in it, "
+            "and each folder has an `index.md` with its topics and best-supported observations. The bundle "
+            "follows the Open Knowledge Format (https://okf.md/spec/). Built on request, deterministically, so "
+            "a file keeps its path as the bank changes. Experimental."
+        ),
+        operation_id="get_observation_tree",
+        tags=["Memory"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_get_observation_tree(
+        bank_id: str,
+        tags: list[str] | None = Query(
+            default=None,
+            description="Only group observations carrying these tags (the scope), as in recall.",
+        ),
+        tags_match: TagsMatch = Query(default="any", description="How `tags` match (same modes as recall)."),
+        tag_groups: str | None = Query(default=None, description=_TAG_GROUPS_QUERY_DESCRIPTION),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Return the observation tree for a bank, optionally for one tag scope."""
+        try:
+            tree = await app.state.memory.get_observation_tree(
+                bank_id,
+                tags=tags,
+                tags_match=tags_match,
+                tag_groups=_parse_tag_groups_query(tag_groups, tags),
+                request_context=request_context,
+            )
+            # Validated and encoded off the event loop, like the build: for a large bank this is
+            # seconds of CPU that would otherwise hold every other request on this worker. Returned
+            # as a ready body so FastAPI does not validate and encode it a second time on the loop.
+            return Response(
+                content=await asyncio.to_thread(_observation_tree_json, tree), media_type="application/json"
+            )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/observations/tree")
+
+    @app.get(
         "/v1/default/banks/{bank_id}/entities/graph",
         response_model=EntityGraphResponse,
         summary="Get entity co-occurrence graph",
@@ -6232,10 +6401,12 @@ def _register_routes(app: FastAPI):
         ),
         limit: int = Query(100, ge=1, le=1000),
         offset: int = Query(0, ge=0),
-        exclude_knowledge_pages: bool = Query(
+        exclude_pages: bool = Query(
             False,
-            description="Leave out the mental models that hold knowledge page content (list standalone models only).",
+            description="Leave out the mental models that hold page content (list standalone models only).",
         ),
+        # deprecated-name: old spelling of exclude_pages, kept for existing callers. Remove in 2.x.
+        exclude_knowledge_pages: bool = Query(False, deprecated=True, description="Deprecated: use exclude_pages."),
         request_context: RequestContext = Depends(get_request_context),
     ):
         """List mental models for a bank.
@@ -6261,7 +6432,7 @@ def _register_routes(app: FastAPI):
                 limit=limit,
                 offset=offset,
                 with_staleness=True,
-                exclude_knowledge_pages=exclude_knowledge_pages,
+                exclude_pages=exclude_pages or exclude_knowledge_pages,
                 request_context=request_context,
             )
             return MentalModelListResponse(
@@ -6568,7 +6739,7 @@ def _register_routes(app: FastAPI):
                 # the model's current trigger. A full dump would carry this model's own
                 # defaults (mode="full", exclude_mental_models=False, no cron) into every
                 # update, so changing one setting silently reset the rest — which for a
-                # knowledge page meant losing delta mode and its observation-only scope.
+                # page meant losing delta mode and its observation-only scope.
                 # Same fix as #3506, which corrected only the page routes.
                 trigger=body.trigger.model_dump(exclude_unset=True) if body.trigger else None,
                 request_context=request_context,
@@ -6616,7 +6787,7 @@ def _register_routes(app: FastAPI):
             raise _internal_error(e, f"DELETE /v1/default/banks/{bank_id}/mental-models/{mental_model_id}")
 
     # =========================================================================
-    # KNOWLEDGE BASE ENDPOINTS (folders + pages, markdown)
+    # PAGES ENDPOINTS (folders + pages, markdown)
     # =========================================================================
     # A hierarchy of folders and pages over mental models. Pages render to markdown
     # documents (markdown body + YAML frontmatter); see engine/page_markdown.py. The static
@@ -6624,55 +6795,79 @@ def _register_routes(app: FastAPI):
     # the /pages/{id} and /nodes/{id} path-parameter routes so they win.
 
     @app.get(
-        "/v1/default/banks/{bank_id}/knowledge-base/tree",
-        response_model=KnowledgeTreeResponse,
-        summary="Get the knowledge-base tree",
-        description="Return the knowledge base as a nested tree of folders and pages.",
-        operation_id="get_knowledge_base_tree",
-        tags=["Knowledge Base"],
+        "/v1/default/banks/{bank_id}/pages/tree",
+        response_model=PageTreeResponse,
+        summary="Get the page tree",
+        description="Return a bank's pages as a nested tree of folders and pages.",
+        operation_id="get_page_tree",
+        tags=["Pages"],
         responses=_BANK_NOT_FOUND_RESPONSES,
     )
-    async def api_knowledge_base_tree(
+    @app.get(
+        "/v1/default/banks/{bank_id}/knowledge-base/tree",
+        summary="Get the page tree (deprecated path)",
+        description="Deprecated alias of `GET /v1/default/banks/{bank_id}/pages/tree`; same request and response. "
+        "Removed in 2.x.",
+        response_model=PageTreeResponse,
+        operation_id="get_knowledge_base_tree",
+        tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_page_tree(
         bank_id: str,
-        tag_filter: KnowledgeTagFilter = Depends(_knowledge_tag_filter),
+        tag_filter: PageTagFilter = Depends(_page_tag_filter),
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Return the folder/page tree for a bank."""
         try:
-            nodes = await app.state.memory.list_knowledge_nodes(
+            nodes = await app.state.memory.list_page_nodes(
                 bank_id=bank_id, with_staleness=True, tag_filter=tag_filter, request_context=request_context
             )
-            return KnowledgeTreeResponse(roots=_build_knowledge_tree(nodes))
+            return PageTreeResponse(roots=_build_page_tree(nodes))
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/knowledge-base/tree")
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/pages/tree")
 
     @app.post(
-        "/v1/default/banks/{bank_id}/knowledge-base/folders",
-        response_model=KnowledgeNode,
+        "/v1/default/banks/{bank_id}/pages/folders",
+        response_model=PageNode,
         status_code=201,
-        summary="Create a knowledge-base folder",
+        summary="Create a folder",
         description="Create a folder, optionally nested under a parent folder.",
+        operation_id="create_page_folder",
+        tags=["Pages"],
+    )
+    @app.post(
+        "/v1/default/banks/{bank_id}/knowledge-base/folders",
+        summary="Create a folder (deprecated path)",
+        description="Deprecated alias of `POST /v1/default/banks/{bank_id}/pages/folders`; same request and response. "
+        "Removed in 2.x.",
+        response_model=PageNode,
+        status_code=201,
         operation_id="create_knowledge_folder",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
     )
-    async def api_create_knowledge_folder(
+    async def api_create_page_folder(
         bank_id: str,
         body: CreateFolderRequest,
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Create a folder node."""
         try:
-            node = await app.state.memory.create_knowledge_folder(
+            node = await app.state.memory.create_page_folder(
                 bank_id=bank_id,
                 name=body.name,
                 parent_id=body.parent_id,
                 request_context=request_context,
             )
-            return _knowledge_node_model(node)
+            return _page_node_model(node)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except OperationValidationError as e:
@@ -6680,26 +6875,38 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/knowledge-base/folders")
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/pages/folders")
 
     @app.post(
-        "/v1/default/banks/{bank_id}/knowledge-base/pages",
-        response_model=CreateKnowledgePageResponse,
+        "/v1/default/banks/{bank_id}/pages",
+        response_model=CreatePageResponse,
         status_code=201,
-        summary="Create a knowledge-base page",
+        summary="Create a page",
         description="Create a page (a mental model + tree node). Content is generated asynchronously; "
         "use the returned operation_id to track completion.",
+        operation_id="create_page",
+        tags=["Pages"],
+    )
+    @app.post(
+        "/v1/default/banks/{bank_id}/knowledge-base/pages",
+        summary="Create a page (deprecated path)",
+        description="Deprecated alias of `POST /v1/default/banks/{bank_id}/pages`; same request and response. "
+        "Removed in 2.x.",
+        response_model=CreatePageResponse,
+        status_code=201,
         operation_id="create_knowledge_page",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
     )
-    async def api_create_knowledge_page(
+    async def api_create_page(
         bank_id: str,
         body: CreatePageRequest,
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Create a page node (async content generation)."""
         try:
-            node = await app.state.memory.create_knowledge_page(
+            node = await app.state.memory.create_page(
                 bank_id=bank_id,
                 name=body.name,
                 source_query=body.source_query,
@@ -6708,7 +6915,7 @@ def _register_routes(app: FastAPI):
                 tags=body.tags if body.tags else None,
                 max_tokens=body.max_tokens,
                 # Only what the client actually set: the engine merges these over the
-                # knowledge-page defaults, and a full dump would drown them in this model's
+                # page defaults, and a full dump would drown them in this model's
                 # own field defaults (mode="full", exclude_mental_models=False) — which is
                 # how every page created with a trigger lost its delta refresh (#3506).
                 trigger=body.trigger.model_dump(exclude_unset=True) if body.trigger else None,
@@ -6721,7 +6928,7 @@ def _register_routes(app: FastAPI):
                 mental_model_id=node["mental_model_id"],
                 request_context=request_context,
             )
-            return CreateKnowledgePageResponse(
+            return CreatePageResponse(
                 page_id=node["id"],
                 mental_model_id=node["mental_model_id"],
                 operation_id=result["operation_id"],
@@ -6733,77 +6940,99 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/knowledge-base/pages")
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/pages")
 
     @app.get(
-        "/v1/default/banks/{bank_id}/knowledge-base/export",
-        response_model=KnowledgePageBundleResponse,
-        summary="Export the knowledge base as a markdown bundle",
+        "/v1/default/banks/{bank_id}/pages/export",
+        response_model=PageBundleResponse,
+        summary="Export the pages as a markdown bundle",
         description="Return a portable markdown bundle: a nested index.md, one <id>.md per page, and history logs.",
-        operation_id="export_knowledge_base",
-        tags=["Knowledge Base"],
+        operation_id="export_pages",
+        tags=["Pages"],
         responses=_BANK_NOT_FOUND_RESPONSES,
     )
-    async def api_export_knowledge_base(
+    @app.get(
+        "/v1/default/banks/{bank_id}/knowledge-base/export",
+        summary="Export the pages as a markdown bundle (deprecated path)",
+        description="Deprecated alias of `GET /v1/default/banks/{bank_id}/pages/export`; same request and response. "
+        "Removed in 2.x.",
+        response_model=PageBundleResponse,
+        operation_id="export_knowledge_base",
+        tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_export_pages(
         bank_id: str,
         request_context: RequestContext = Depends(get_request_context),
     ):
-        """Export a bank's knowledge base as a flat markdown bundle."""
+        """Export a bank's pages as a flat markdown bundle."""
         try:
-            export = await app.state.memory.export_knowledge_base(bank_id=bank_id, request_context=request_context)
+            export = await app.state.memory.export_pages(bank_id=bank_id, request_context=request_context)
             files = [
-                KnowledgePageBundleFile(
-                    path=page_markdown.INDEX_FILENAME, content=page_markdown.render_index(export.nodes)
-                )
+                PageBundleFile(path=page_markdown.INDEX_FILENAME, content=page_markdown.render_index(export.nodes))
             ]
             for page in export.pages:
                 files.append(
-                    KnowledgePageBundleFile(
+                    PageBundleFile(
                         path=page_markdown.page_filename(page.node_id),
                         content=page_markdown.render_document(page.page),
                     )
                 )
                 if page.history:
                     files.append(
-                        KnowledgePageBundleFile(
+                        PageBundleFile(
                             path=page_markdown.log_filename(page.node_id),
                             content=page_markdown.render_log(page.page, page.history),
                         )
                     )
-            return KnowledgePageBundleResponse(files=files)
+            return PageBundleResponse(files=files)
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/knowledge-base/export")
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/pages/export")
 
     @app.get(
-        "/v1/default/banks/{bank_id}/knowledge-base/search",
-        response_model=KnowledgePageSearchResponse,
-        summary="Hybrid search over knowledge pages (BM25 + vector)",
+        "/v1/default/banks/{bank_id}/pages/search",
+        response_model=PageSearchResponse,
+        summary="Hybrid search over pages (BM25 + vector)",
         description=(
-            "Doc-level hybrid search across a bank's knowledge pages: a full-text (BM25) match "
+            "Doc-level hybrid search across a bank's pages: a full-text (BM25) match "
             "and a vector-similarity match, Reciprocal-Rank-Fusion fused. No reranker — tuned for latency."
         ),
-        operation_id="search_knowledge_base",
-        tags=["Knowledge Base"],
+        operation_id="search_pages",
+        tags=["Pages"],
         responses=_BANK_NOT_FOUND_RESPONSES,
     )
-    async def api_search_knowledge_base(
+    @app.get(
+        "/v1/default/banks/{bank_id}/knowledge-base/search",
+        summary="Hybrid search over pages (BM25 + vector) (deprecated path)",
+        description="Deprecated alias of `GET /v1/default/banks/{bank_id}/pages/search`; same request and response. "
+        "Removed in 2.x.",
+        response_model=PageSearchResponse,
+        operation_id="search_knowledge_base",
+        tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_search_pages(
         bank_id: str,
         q: str = Query(..., description="Search query", min_length=1),
         limit: int = Query(10, ge=1, le=50, description="Maximum results to return"),
-        tag_filter: KnowledgeTagFilter = Depends(_knowledge_tag_filter),
+        tag_filter: PageTagFilter = Depends(_page_tag_filter),
         request_context: RequestContext = Depends(get_request_context),
     ):
-        """Return knowledge pages ranked by fused BM25 + vector relevance."""
+        """Return pages ranked by fused BM25 + vector relevance."""
         try:
-            results = await app.state.memory.search_knowledge_pages(
+            results = await app.state.memory.search_pages(
                 bank_id=bank_id, query=q, limit=limit, tag_filter=tag_filter, request_context=request_context
             )
-            return KnowledgePageSearchResponse(
-                results=[KnowledgePageSearchResult(**r) for r in results],
+            return PageSearchResponse(
+                results=[PageSearchResult(**r) for r in results],
                 total=len(results),
             )
         except OperationValidationError as e:
@@ -6811,49 +7040,69 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/knowledge-base/search")
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/pages/search")
 
     @app.get(
-        "/v1/default/banks/{bank_id}/knowledge-base/pages/{page_id}",
-        response_model=KnowledgePageResponse,
-        summary="Get a knowledge-base page",
+        "/v1/default/banks/{bank_id}/pages/{page_id}",
+        response_model=PageResponse,
+        summary="Get a page",
         description="Return a single page as a markdown document (frontmatter + markdown body).",
+        operation_id="get_page",
+        tags=["Pages"],
+    )
+    @app.get(
+        "/v1/default/banks/{bank_id}/knowledge-base/pages/{page_id}",
+        summary="Get a page (deprecated path)",
+        description="Deprecated alias of `GET /v1/default/banks/{bank_id}/pages/{page_id}`; same request and response. "
+        "Removed in 2.x.",
+        response_model=PageResponse,
         operation_id="get_knowledge_page",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
     )
-    async def api_get_knowledge_page(
+    async def api_get_page(
         bank_id: str,
         page_id: str,
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Get a single page as a markdown document."""
         try:
-            node = await app.state.memory.get_knowledge_page(
-                bank_id=bank_id, page_id=page_id, request_context=request_context
-            )
+            node = await app.state.memory.get_page(bank_id=bank_id, page_id=page_id, request_context=request_context)
             if node is None:
-                raise HTTPException(status_code=404, detail=f"Knowledge page '{page_id}' not found")
-            return _knowledge_page_response(node)
+                raise HTTPException(status_code=404, detail=f"Page '{page_id}' not found")
+            return _page_response(node)
         except (AuthenticationError, HTTPException):
             raise
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except Exception as e:
-            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/knowledge-base/pages/{page_id}")
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/pages/{page_id}")
 
     @app.patch(
-        "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
-        response_model=KnowledgeNode,
-        summary="Rename/move a knowledge-base node or update a page's options",
+        "/v1/default/banks/{bank_id}/pages/nodes/{node_id}",
+        response_model=PageNode,
+        summary="Rename/move a page node or update a page's options",
         description="Rename a node (set `name`), move it under another folder (set `parent_id`, null "
         "for the root), and/or update a page's options (`source_query`, `tags`, `max_tokens`, `trigger`). "
         "Changing `source_query` schedules an async refresh so the page rebuilds against the new question. "
         "`trigger` is applied as a patch: the fields you send are updated and the rest keep the page's "
         "current values.",
+        operation_id="update_page_node",
+        tags=["Pages"],
+    )
+    @app.patch(
+        "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
+        summary="Rename/move a page node or update a page's options (deprecated path)",
+        description="Deprecated alias of `PATCH /v1/default/banks/{bank_id}/pages/nodes/{node_id}`; same request and response. "
+        "Removed in 2.x.",
+        response_model=PageNode,
         operation_id="update_knowledge_node",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
     )
-    async def api_update_knowledge_node(
+    async def api_update_page_node(
         bank_id: str,
         node_id: str,
         body: UpdateNodeRequest,
@@ -6873,7 +7122,7 @@ def _register_routes(app: FastAPI):
             # One call, one transaction: a rename must not survive the move that
             # fails after it, which is what left clients retrying against a tree
             # they never asked for.
-            updated = await app.state.memory.update_knowledge_node(
+            updated = await app.state.memory.update_page_node(
                 bank_id=bank_id,
                 node_id=node_id,
                 name=body.name,
@@ -6890,7 +7139,7 @@ def _register_routes(app: FastAPI):
                 request_context=request_context,
             )
             if updated is None:
-                raise HTTPException(status_code=404, detail=f"Knowledge node '{node_id}' not found")
+                raise HTTPException(status_code=404, detail=f"Page node '{node_id}' not found")
             # A new source query means the content is stale — rebuild it. Scheduled
             # only once the patch has committed, so a refresh is never queued for a
             # change that rolled back.
@@ -6900,7 +7149,7 @@ def _register_routes(app: FastAPI):
                     mental_model_id=updated["mental_model_id"],
                     request_context=request_context,
                 )
-            return _knowledge_node_model(updated)
+            return _page_node_model(updated)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except (AuthenticationError, HTTPException):
@@ -6908,34 +7157,44 @@ def _register_routes(app: FastAPI):
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except Exception as e:
-            raise _internal_error(e, f"PATCH /v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}")
+            raise _internal_error(e, f"PATCH /v1/default/banks/{bank_id}/pages/nodes/{node_id}")
 
     @app.delete(
-        "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
-        summary="Delete a knowledge-base node",
+        "/v1/default/banks/{bank_id}/pages/nodes/{node_id}",
+        summary="Delete a page node",
         description="Delete a folder or page and its whole subtree (pages' mental models are removed too).",
+        operation_id="delete_page_node",
+        tags=["Pages"],
+    )
+    @app.delete(
+        "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
+        summary="Delete a page node (deprecated path)",
+        description="Deprecated alias of `DELETE /v1/default/banks/{bank_id}/pages/nodes/{node_id}`; same request and response. "
+        "Removed in 2.x.",
         operation_id="delete_knowledge_node",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
     )
-    async def api_delete_knowledge_node(
+    async def api_delete_page_node(
         bank_id: str,
         node_id: str,
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Delete a node and its subtree."""
         try:
-            deleted = await app.state.memory.delete_knowledge_node(
+            deleted = await app.state.memory.delete_page_node(
                 bank_id=bank_id, node_id=node_id, request_context=request_context
             )
             if not deleted:
-                raise HTTPException(status_code=404, detail=f"Knowledge node '{node_id}' not found")
+                raise HTTPException(status_code=404, detail=f"Page node '{node_id}' not found")
             return {"status": "deleted"}
         except (AuthenticationError, HTTPException):
             raise
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except Exception as e:
-            raise _internal_error(e, f"DELETE /v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}")
+            raise _internal_error(e, f"DELETE /v1/default/banks/{bank_id}/pages/nodes/{node_id}")
 
     # =========================================================================
     # DIRECTIVES ENDPOINTS
@@ -8234,13 +8493,13 @@ def _register_routes(app: FastAPI):
             # tags, max_tokens and trigger and nothing else. Asking for content
             # would pull every model's synthesized body across the wire, and
             # report a read of it, for a field this endpoint discards.
-            # Knowledge pages are left out: a template carries no pages, and their
+            # Pages are left out: a template carries no pages, and their
             # models would come back on import as standalone mental models.
             mental_models_raw = await app.state.memory.list_mental_models(
                 bank_id=bank_id,
                 limit=None,
                 detail="config",
-                exclude_knowledge_pages=True,
+                exclude_pages=True,
                 request_context=request_context,
             )
             template_mental_models: list[BankTemplateMentalModel] = []
@@ -8334,7 +8593,7 @@ def _register_routes(app: FastAPI):
         "carries download_url (fetch the ZIP from GET /v1/default/files/download/{key}), storage_key, byte_size, "
         "and filename. Pass document_id query params to export specific documents, or omit to export the whole "
         "bank; include_observations=true carries consolidated observations and include_knowledge_base=true carries "
-        "Mental Models plus Knowledge Pages (all whole-bank export only).",
+        "Mental Models plus Pages (all whole-bank export only).",
         operation_id="export_documents",
         tags=["Document Transfer"],
         # Superseded by POST /v1/default/banks/{bank_id}/transfer/export, which
@@ -8350,7 +8609,7 @@ def _register_routes(app: FastAPI):
         ),
         include_knowledge_base: bool = Query(
             default=False,
-            description="Also export Mental Models and Knowledge Pages (restored on import; whole-bank only)",
+            description="Also export Mental Models and Pages (restored on import; whole-bank only)",
         ),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -8449,11 +8708,11 @@ def _register_routes(app: FastAPI):
     #                       attachments (bytes included), the curation archive,
     #                       the operations log, the maintenance queues, and what
     #                       the bank synthesized from all of it: mental models,
-    #                       their refresh history and the knowledge-page tree
+    #                       their refresh history and the page tree
     #   include_bank_config the bank row (per-bank config), directives, webhooks
     #   include_history     audit_log and llm_requests
     #
-    # Mental models and knowledge pages are data, not configuration: their
+    # Mental models and pages are data, not configuration: their
     # evidence cites memory units by id, so they are only coherent alongside the
     # facts they were derived from.
     #
@@ -8467,7 +8726,7 @@ def _register_routes(app: FastAPI):
         description="Submit an async export of a bank as a transfer ZIP archive. Three flags choose what the "
         "archive carries: include_data (documents, facts, observations, attachments and their bytes, the "
         "curation archive, the operations log and the maintenance queues), include_bank_config (bank config, "
-        "mental models and their history, knowledge pages), include_bank_config (the bank's config "
+        "mental models and their history, pages), include_bank_config (the bank's config "
         "overrides, directives and webhooks) and include_history "
         "(audit_log, llm_requests). Embeddings and database ids are never carried — importing re-embeds with "
         "the target bank's model and re-resolves entities, so an archive moves between instances configured "
@@ -8661,7 +8920,7 @@ def _register_routes(app: FastAPI):
         "This is the export and import above run back to back on this instance, so nothing is re-extracted "
         "and no LLM is called — facts are re-embedded and entities re-resolved, exactly as a restore does. "
         "The same three flags choose what the clone inherits: include_data (documents, facts, observations, "
-        "attachments, the curation archive, the operations log, and the mental models and knowledge pages "
+        "attachments, the curation archive, the operations log, and the mental models and pages "
         "synthesized from them), include_bank_config (the bank's config overrides, directives and "
         "**webhooks**) and include_history (audit_log, llm_requests).\n\n"
         "Note the webhooks: they travel with the bank's configuration, so a clone made with the default "
@@ -8680,8 +8939,7 @@ def _register_routes(app: FastAPI):
         target_bank_id: str = Query(..., description="Bank to create; must not already exist"),
         include_data: bool = Query(
             default=True,
-            description="Copy the memories, what backs them, and the mental models and knowledge pages "
-            "synthesized from them",
+            description="Copy the memories, what backs them, and the mental models and pages synthesized from them",
         ),
         include_bank_config: bool = Query(
             default=True, description="Copy the bank's config overrides, directives and webhooks"
@@ -8832,7 +9090,7 @@ def _register_routes(app: FastAPI):
             if file_info is None:
                 raise HTTPException(status_code=404, detail="File not found")
 
-            headers = {"Content-Disposition": f'attachment; filename="{bank_id}-documents.zip"'}
+            headers = {"Content-Disposition": content_disposition("attachment", f"{bank_id}-documents.zip")}
             if file_info.size is not None:
                 headers["Content-Length"] = str(file_info.size)
 

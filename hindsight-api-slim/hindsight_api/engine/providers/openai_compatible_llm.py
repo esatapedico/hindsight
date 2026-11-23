@@ -59,6 +59,7 @@ from hindsight_api.engine.llm_transport import (
 from hindsight_api.engine.llm_wrapper import parse_llm_json
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
 from hindsight_api.engine.providers.openai_compatible_headers import with_openai_compatible_user_agent
+from hindsight_api.engine.providers.tools_via_schema import native_call_reply
 from hindsight_api.engine.remote_retry import jittered_backoff
 from hindsight_api.engine.response_models import (
     BatchRequest,
@@ -73,6 +74,15 @@ from hindsight_api.metrics import get_metrics_collector
 from hindsight_api.worker.stage import set_stage
 
 from ..response_models import LLMCallResult
+
+# The line that introduces the schema pasted into the prompt on the soft path. It was "You
+# must respond with valid JSON matching this schema:", and Gemma 4 on vLLM, writing retain
+# unconstrained, sometimes answered with the schema itself instead of the facts: 6 of 2,278
+# retain chunks. Worded as a description the answer must not repeat, 0 of 1,615.
+_SCHEMA_INSTRUCTION = (
+    "Respond with one JSON object holding your answer, shaped as this JSON Schema describes. "
+    "The schema is a description, not the answer: never repeat it."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -391,10 +401,10 @@ def record_retried_attempt(
     model: str,
     scope: str,
     messages: list[dict[str, Any]],
-    error: ProviderResponseError,
+    error: BaseException,
     started: float,
 ) -> None:
-    """Trace an attempt that came back unusable and is about to be retried.
+    """Trace an attempt that failed (an unusable reply, a timeout, a dropped connection) and is about to be retried.
 
     The final failure is traced by the wrapper, but a retried attempt otherwise leaves
     only a log line: it was still billed (often for reasoning tokens), and counting
@@ -403,6 +413,9 @@ def record_retried_attempt(
     from hindsight_api.tracing import get_span_recorder
 
     usage = current_response_usage()
+    # Consumed here: a later attempt that dies before any reply (a timeout) would
+    # otherwise attach this attempt's tokens again and count them twice.
+    stash_response_usage(None)
     duration = time.perf_counter() - started
     get_metrics_collector().record_llm_call(
         provider=provider,
@@ -427,7 +440,7 @@ def record_retried_attempt(
         thoughts_tokens=usage.thoughts_tokens if usage else 0,
         duration=duration,
         error=error,
-        served_by=error.served_by,
+        served_by=getattr(error, "served_by", None),
     )
 
 
@@ -436,7 +449,9 @@ def _is_openrouter(provider: str, base_url: str | None) -> bool:
     return provider == "openrouter" or urlparse(base_url or "").hostname == "openrouter.ai"
 
 
-def _content_or_error(response: Any, *, provider: str, model: str, scope: str) -> tuple[str, Any]:
+def _content_or_error(
+    response: Any, *, provider: str, model: str, scope: str, response_format: Any = None
+) -> tuple[str, Any]:
     """Extract message.content, turning provider shape issues into useful errors.
 
     Raises ``OutputTooLongError`` on a token-limit truncation and
@@ -476,6 +491,9 @@ def _content_or_error(response: Any, *, provider: str, model: str, scope: str) -
     content = _message_content(message)
     if content is None or content == "":
         tool_calls = _message_tool_calls(message)
+        native = native_call_reply(response_format, tool_calls)
+        if native is not None:
+            return native, choice
         refusal = _message_refusal(message)
         retryable = finish_reason not in {"content_filter"}
         raise ProviderResponseError(
@@ -576,6 +594,36 @@ def batch_result_from_chat_completion(custom_id: str, body: dict[str, Any] | Non
     return BatchResult(custom_id=custom_id, content=content, usage=usage)
 
 
+_TEXT_PART_TYPES = ("text", "input_text")
+
+
+def _content_text(content: Any) -> str:
+    """The text of a message, whether its content is a string or a list of parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") in _TEXT_PART_TYPES)
+    return ""
+
+
+def _prepend_text(content: Any, text: str) -> Any:
+    """``text`` put in front of a message's text, keeping any image/file parts.
+
+    A part list (multimodal) gets it in its first text part, or in a new text part when
+    the message is images only.
+    """
+    if isinstance(content, str):
+        return f"{text}\n\n{content}"
+    parts = list(content)
+    for i, part in enumerate(parts):
+        if isinstance(part, dict) and part.get("type") in _TEXT_PART_TYPES:
+            parts[i] = {**part, "text": f"{text}\n\n{part.get('text', '')}"}
+            return parts
+    # Responses-API parts are typed input_*; chat parts are plain.
+    responses_shape = any(isinstance(p, dict) and str(p.get("type", "")).startswith("input_") for p in parts)
+    return [{"type": "input_text" if responses_shape else "text", "text": text}, *parts]
+
+
 def _ensure_json_word_in_user_message(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Some OpenAI-compatible gateways require 'json' in a user message for json_object mode."""
 
@@ -583,17 +631,21 @@ def _ensure_json_word_in_user_message(messages: list[dict[str, Any]]) -> list[di
     user_indexes = [
         index
         for index, message in enumerate(normalized)
-        if message.get("role") == "user" and isinstance(message.get("content"), str)
+        # A multimodal turn (a retained image) counts too. When only string turns
+        # counted, an image-only conversation got the hint as a new user turn after the
+        # image one, and strict chat templates refuse two user turns in a row with
+        # "Conversation roles must alternate" (#6349).
+        if message.get("role") == "user" and isinstance(message.get("content"), (str, list))
     ]
     if not user_indexes:
         normalized.append({"role": "user", "content": JSON_MODE_USER_HINT})
         return normalized
 
-    if any("json" in normalized[index]["content"] for index in user_indexes):
+    if any("json" in _content_text(normalized[index]["content"]) for index in user_indexes):
         return normalized
 
     last_user = user_indexes[-1]
-    normalized[last_user]["content"] = f"{JSON_MODE_USER_HINT}\n\n{normalized[last_user]['content']}"
+    normalized[last_user]["content"] = _prepend_text(normalized[last_user]["content"], JSON_MODE_USER_HINT)
     return normalized
 
 
@@ -1303,9 +1355,14 @@ class OpenAICompatibleLLM(LLMInterface):
                     },
                 }
             else:
-                # Soft enforcement: add schema to prompt and use json_object mode
+                # Soft enforcement: the schema in the prompt, plus json_object, or, with
+                # ENV_LLM_OPENAI_COMPATIBLE_ENFORCE_SCHEMA, the schema enforced by the backend.
+                # The prompt keeps the schema either way: a grammar forces only the required
+                # fields, and without the text Gemma 4 never wrote the optional ones it is not
+                # told about (event dates on 0 of 390 facts, 252 of 402 with the text).
+                enforce = schema is not None and self._supports_json_mode(scope) and self._enforces_schema()
                 if schema is not None:
-                    schema_msg = f"\n\nYou must respond with valid JSON matching this schema:\n{json.dumps(schema, indent=2, ensure_ascii=False)}"
+                    schema_msg = f"\n\n{_SCHEMA_INSTRUCTION}\n{json.dumps(schema, indent=2, ensure_ascii=False)}"
 
                     if call_params["messages"] and call_params["messages"][0].get("role") == "system":
                         first_msg = call_params["messages"][0]
@@ -1315,7 +1372,12 @@ class OpenAICompatibleLLM(LLMInterface):
                         first_msg = call_params["messages"][0]
                         if isinstance(first_msg, dict) and isinstance(first_msg.get("content"), str):
                             first_msg["content"] = schema_msg + "\n\n" + first_msg["content"]
-                if self._supports_json_mode():
+                if enforce:
+                    call_params["response_format"] = {
+                        "type": "json_schema",
+                        "json_schema": {"name": "response", "strict": False, "schema": schema},
+                    }
+                elif self._supports_json_mode(scope):
                     call_params["messages"] = _ensure_json_word_in_user_message(call_params["messages"])
                     call_params["response_format"] = {"type": "json_object"}
 
@@ -1342,6 +1404,7 @@ class OpenAICompatibleLLM(LLMInterface):
         last_exception = None
 
         for attempt in range(max_retries + 1):
+            attempt_started = time.perf_counter()
             # Surface attempt count in worker stage so JSON-schema retry loops
             # are visible from logs (small models on strict structured output
             # often loop here). Cheap no-op outside worker context.
@@ -1364,6 +1427,7 @@ class OpenAICompatibleLLM(LLMInterface):
                         provider=self.provider,
                         model=self.model,
                         scope=scope,
+                        response_format=response_format,
                     )
 
                     # Strip reasoning model thinking tags (closed and unclosed).
@@ -1443,6 +1507,7 @@ class OpenAICompatibleLLM(LLMInterface):
                         provider=self.provider,
                         model=self.model,
                         scope=scope,
+                        response_format=response_format,
                     )
 
                     # Free-form (non-structured) output also leaks reasoning tags:
@@ -1531,6 +1596,14 @@ class OpenAICompatibleLLM(LLMInterface):
                 )
                 logger.warning(f"Connection error (HTTP {status_code}), attempt {attempt + 1}: {describe_llm_error(e)}")
                 if attempt < max_retries:
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
                     backoff = min(initial_backoff * (2**attempt), max_backoff)
                     await asyncio.sleep(backoff)
                     continue
@@ -1630,7 +1703,7 @@ class OpenAICompatibleLLM(LLMInterface):
                         scope=scope,
                         messages=messages,
                         error=e,
-                        started=start_time,
+                        started=attempt_started,
                     )
                     logger.warning(
                         f"Provider response error ({self.provider}/{self.model}, scope={scope}, "
@@ -1733,6 +1806,7 @@ class OpenAICompatibleLLM(LLMInterface):
 
         session = self._ollama_http.get()
         for attempt in range(max_retries + 1):
+            attempt_started = time.perf_counter()
             try:
                 async with attempt_context() if attempt_context is not None else nullcontext():
                     set_stage(f"llm.ollama_native.{scope}.attempt={attempt + 1}/{max_retries + 1}")
@@ -1754,6 +1828,8 @@ class OpenAICompatibleLLM(LLMInterface):
                     )
                 )
                 content = result.get("message", {}).get("content", "")
+                if not content:
+                    content = native_call_reply(response_format, result.get("message", {}).get("tool_calls")) or ""
 
                 # Same case as the OpenAI-compatible path, different key: Ollama
                 # reports a token cap as done_reason "length". Raised ahead of the
@@ -1892,7 +1968,7 @@ class OpenAICompatibleLLM(LLMInterface):
                         scope=scope,
                         messages=messages,
                         error=e,
-                        started=start_time,
+                        started=attempt_started,
                     )
                     logger.warning(f"Ollama response error (attempt {attempt + 1}/{max_retries + 1}): {e}")
                     backoff = min(initial_backoff * (2**attempt), max_backoff)
@@ -1918,6 +1994,14 @@ class OpenAICompatibleLLM(LLMInterface):
                 last_exception = e
                 if attempt < max_retries:
                     logger.warning(f"Ollama connection error (attempt {attempt + 1}/{max_retries + 1}): {e}")
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
                     backoff = min(initial_backoff * (2**attempt), max_backoff)
                     await asyncio.sleep(backoff)
                     continue
@@ -1947,11 +2031,19 @@ class OpenAICompatibleLLM(LLMInterface):
         """
         return self.provider != "deepseek"
 
-    def _supports_json_mode(self) -> bool:
+    def _enforces_schema(self) -> bool:
+        """Whether the soft path asks the backend to enforce the schema rather than json_object."""
+        from hindsight_api.config import get_config
+
+        return get_config().llm_openai_compatible_enforce_schema
+
+    def _supports_json_mode(self, scope: str) -> bool:
         """Whether to send ``json_object`` on the soft path, or the schema in the prompt only."""
         from hindsight_api.config import get_config
 
         config = get_config()
+        if scope.startswith("retain") and config.retain_llm_openai_compatible_json_mode is not None:
+            return config.retain_llm_openai_compatible_json_mode
         if config.llm_openai_compatible_json_mode is not None:
             return config.llm_openai_compatible_json_mode
         if self.provider == "llamacpp":

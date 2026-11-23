@@ -58,6 +58,7 @@ from .structured_doc import (
     make_block_id,
     make_unique_id,
     normalize_block_text,
+    promote_embedded_headings,
     slugify_heading,
 )
 
@@ -478,6 +479,14 @@ def _unreachable_correction_prompt(
             continue
         lines += ["", f"The blocks of section {section.id} are:"]
         lines += [f"- {block.id}: {block.text[:80]!r}" for block in section.blocks]
+    # A section the reply adds is not in the list above, so a chain of new
+    # sections can only be fixed by naming them by heading (#6583).
+    if any(e.get("op") == "add_section" for e in skipped):
+        lines += [
+            "",
+            "A section this reply adds has no id yet: to place a new section after it, "
+            "set ``after_section_id`` to its heading exactly as you wrote it.",
+        ]
     lines += [
         "",
         "Send the COMPLETE list again, with every section_id and block_id copied "
@@ -808,4 +817,4 @@ def apply_operations(
 
         skip(op, f"unhandled op type: {type(op).__name__}")  # pragma: no cover
 
-    return AppliedDelta(document=new_doc, applied=applied, skipped=skipped)
+    return AppliedDelta(document=promote_embedded_headings(new_doc, reserved_ids), applied=applied, skipped=skipped)

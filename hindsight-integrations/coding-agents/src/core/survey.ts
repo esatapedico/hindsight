@@ -2,9 +2,9 @@
  * Codebase survey (Option C): on a cold repo, `session-start.ts` (hook harnesses) or
  * `runtime.ts`'s `seedIfCold` (opencode) spawns a DETACHED headless coding agent alongside the
  * git-history backfill (core/seed.ts) to explore the repo's structure and ingest what it finds as
- * memories, via the `hindsight_ingest_document` MCP tool (core/knowledge-tools.ts).
+ * memories, via the `hindsight_ingest_document` MCP tool (core/page-tools.ts).
  *
- * A Hindsight knowledge page's body is synthesized server-side from the bank's MEMORIES via its
+ * A Hindsight page's body is synthesized server-side from the bank's MEMORIES via its
  * `source_query` — it can't be authored directly. So this survey doesn't write pages itself; it
  * ingests structural findings as documents, and the existing pages (missions.ts PAGES) synthesize
  * from them on the next consolidation, same as git history and chat transcripts do.
@@ -44,7 +44,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stringify as tomlStringify } from "smol-toml";
 import { describeError, log } from "./log";
-import { binOnPath } from "./util";
+import { binOnPath, nodeBinary } from "./util";
 import { resolveHostConfig } from "./host-client";
 import {
   acquireLease,
@@ -238,7 +238,7 @@ function buildSurveyPlan(
       const mcpConfig = JSON.stringify({
         mcpServers: {
           hindsight: {
-            command: "node",
+            command: nodeBinary(),
             args: [opts.mcpServerPath],
             // HINDSIGHT_MCP_HARNESS names the agent whose CLI this recipe drives — the survey's
             // ingests are its writes. mcp-server.js REQUIRES it (it used to default to
@@ -284,7 +284,7 @@ function buildSurveyPlan(
           "--sandbox",
           "read-only",
           "-c",
-          `mcp_servers.hindsight.command="node"`,
+          `mcp_servers.hindsight.command=${tomlValue(nodeBinary())}`,
           "-c",
           `mcp_servers.hindsight.args=${tomlValue([opts.mcpServerPath])}`,
           "-c",
@@ -436,7 +436,7 @@ export async function startCodebaseSurvey(
       try {
         // The agent inherits the supervisor's cwd and env. The spec rides in the environment,
         // never argv — see SURVEY_SPEC_ENV for the endpoint-security kill that argv triggers.
-        const child = spawnFn("node", [supervisorPath], {
+        const child = spawnFn(nodeBinary(), [supervisorPath], {
           cwd: repoDir,
           detached: true,
           stdio: "ignore",
