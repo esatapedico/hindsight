@@ -60,6 +60,7 @@ class _FakeOptions:
     model: str | None = None
     cwd: str | None = None
     setting_sources: list[str] | None = None
+    settings: str | None = None
 
 
 class _FakeAssistantMessage:
@@ -154,6 +155,7 @@ def _extraction_config() -> SimpleNamespace:
     return SimpleNamespace(
         retain_chunk_size=1000,
         retain_structured_chunk_size=1000,
+        retain_chunk_context_tokens=0,
         # Chunking budgets the image-aware splitter reads; these bodies carry no
         # images, so the values only have to exist.
         retain_max_attachments_per_chunk=8,

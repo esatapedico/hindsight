@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
+from ...config import DEFAULT_RECENCY_ALPHA
 from ...extensions.base import Extension
 
 # The five tag-matching modes, as the HTTP layer already validates them. Declared here
@@ -207,6 +208,37 @@ def document_attachment_filenames(record: "Mapping | None") -> dict[str, str]:
     if not isinstance(decoded, dict):
         return {}
     return {str(k): str(v) for k, v in decoded.items() if k and v}
+
+
+# ------------------------------------------------------------------ stats summary types
+
+
+@dataclass(frozen=True)
+class NameCount:
+    """A name and how often it appears in a stats summary's window."""
+
+    name: str
+    count: int
+
+
+@dataclass(frozen=True)
+class SummaryMemory:
+    """One memory a stats summary quotes; ``proof_count`` is set for observations."""
+
+    text: str
+    time: datetime
+    proof_count: int | None = None
+
+
+@dataclass(frozen=True)
+class StatsSummaryAggregates:
+    """What ``stats_summary`` adds up for a window. ``None`` = this store can't say (cheaply)."""
+
+    documents: int | None = None
+    harnesses: list[NameCount] | None = None
+    entities: list[NameCount] | None = None
+    strongest_observation: SummaryMemory | None = None
+    first_memory: SummaryMemory | None = None
 
 
 # ------------------------------------------------------------------ document and chunk types
@@ -911,6 +943,8 @@ class FullRecallRequest:
     recency_decay_function: str = "linear"
     recency_decay_linear_window_days: float = 365.0
     recency_decay_halflife_days: float = 90.0
+    #: How much recency can move a score, from ``HINDSIGHT_API_RECENCY_ALPHA`` (±alpha/2).
+    recency_alpha: float = DEFAULT_RECENCY_ALPHA
     #: What recency is measured from — ``question_date`` when the caller gave one, else now.
     now: "datetime | None" = None
     min_reranker: "float | None" = None
@@ -1768,6 +1802,12 @@ class MemoriesExtension(Extension, ABC):
         caller passes in. An id from outside the tenant has no row in that tenant's ``banks``
         table, so it consumes a slot of the page and hands the caller a short one.
 
+        **May name banks of any kind.** A store orders every bank it holds, and knowledge banks
+        share the ``banks`` table and this id space, so an id here is not necessarily a memory
+        bank. A caller that needs memory banks only filters on ``banks.kind = 'memory'``, as the
+        memory-bank list does in ``_store_write_stream``; one that walks the whole ordering (a
+        tenant-wide maintenance pass, say) otherwise visits knowledge banks too.
+
         An empty ``page_token`` starts at the most recently written bank; the returned
         ``next_page_token`` is empty exactly when the walk is exhausted.
 
@@ -2486,6 +2526,31 @@ class MemoriesExtension(Extension, ABC):
         occurred_start (the event-time fields fall back to created_at per memory).
         """
         raise NotImplementedError
+
+    async def stats_summary(
+        self,
+        *,
+        conn,
+        fq_table,
+        bank_id: str,
+        start: datetime,
+        end: datetime,
+        entity_limit: int,
+        tag_groups: "list[TagGroup] | None" = None,
+    ) -> StatsSummaryAggregates:
+        """A bank's ``[start, end)`` summed up, beyond the per-hour counts (those come from
+        ``memories_timeseries``).
+
+        Memories are placed on ``COALESCE(mentioned_at, created_at)``; documents on
+        ``created_at``. ``harnesses`` counts the window's documents per ``harness:<id>``
+        tag, ``entities`` the window's memories per mentioned entity (top ``entity_limit``),
+        ``strongest_observation`` is the one with the highest ``proof_count`` and
+        ``first_memory`` the earliest memory. A store must aggregate in place: no memory
+        list crosses the wire. Every answer is optional: leave out (``None``) any the store
+        cannot give within bounded work, or that ran out of its budget, so the endpoint
+        still answers with the rest. The default answers none of them.
+        """
+        return StatsSummaryAggregates()
 
     async def observation_scope_counts(
         self,
@@ -4673,4 +4738,7 @@ __all__ = [
     "build_fact_records",
     "build_text_signals",
     "source_key",
+    "NameCount",
+    "StatsSummaryAggregates",
+    "SummaryMemory",
 ]

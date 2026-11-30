@@ -124,7 +124,7 @@ uv run run-amb --dataset longmemeval --split s -- --category single-session-user
 
 ### Core Engine (hindsight-api-slim/hindsight_api/engine/)
 - `memory_engine.py`: Main orchestrator for retain/recall/reflect operations
-- `llm_wrapper.py`: LLM abstraction supporting OpenAI, Anthropic, Gemini, VertexAI, Groq, MiniMax, Ollama, LM Studio, LiteLLM, Claude Code, GitHub Copilot, DeepSeek, Fireworks, Codex (openai-codex), xAI (xai-oauth), Llama.cpp, Nous, etc. (See `hindsight-docs/docs/developer/configuration.mdx` for full provider lists)
+- `llm_wrapper.py`: LLM abstraction supporting OpenAI, Anthropic, Gemini, VertexAI, Groq, MiniMax, Ollama, LM Studio, LiteLLM, Claude Code, Cursor, Antigravity, GitHub Copilot, DeepSeek, Fireworks, Codex (openai-codex), xAI (xai-oauth), Llama.cpp, Nous, etc. (See `hindsight-docs/docs/developer/configuration.mdx` for full provider lists)
 - `embeddings.py`: Embedding generation supporting local (SentenceTransformers) and standalone/remote providers (in-process: onnx; remote: tei, openai, cohere, zeroentropy, litellm, google, etc.)
 - `cross_encoder.py`: Reranking supporting local (CrossEncoder) and standalone/remote providers (in-process: flashrank, onnx, jina-mlx; remote: tei, cohere, siliconflow, zeroentropy, litellm, google, alibaba, etc.)
 - `query_analyzer.py`: Query intent analysis
@@ -368,15 +368,19 @@ ordinary metadata.
 ### Coding-agents docs are generated from one README
 
 `hindsight-integrations/coding-agents/README.md` is the single source for that package's
-configuration. **Never edit `skill/SKILL.md` or the docs page by hand** — both are generated:
+configuration. It generates two companion skills — `skill/hindsight-coding-agent/SKILL.md` (everyday
+memory use, kept short) and `skill/hindsight-coding-agent-setup/SKILL.md` (install, configuration,
+diagnostics). **Never edit either skill or the docs page by hand** — all are generated:
 
 ```bash
-cd hindsight-integrations/coding-agents && npm run skill:build   # README -> skill/SKILL.md
+cd hindsight-integrations/coding-agents && npm run skill:build   # README -> skill/*/SKILL.md
 node hindsight-docs/scripts/sync-coding-agents-doc.mjs           # README -> docs page
 ```
 
-The regions the skill copies are marked `<!-- skill:begin -->` / `<!-- skill:end -->` in the README;
-the agent-only half (tools, crediting, corrections) lives in `skill-src/preamble.md`.
+The regions the skills copy are marked `<!-- skill:begin -->` / `<!-- skill:end -->` in the README;
+a region marked `skill="setup"` goes to the setup skill, an unmarked one to the everyday skill. The
+agent-only half (tools, crediting, corrections) lives in `skill-src/preamble.md`, and the setup
+skill's opening in `skill-src/setup.md`.
 `src/docs-freshness.test.ts` fails on a stale skill or an undocumented `RawConfig` field. Run
 `./scripts/hooks/lint.sh` BEFORE regenerating — prettier re-pads the README's tables, and a
 generated file built from unformatted source fails the byte comparison in CI.
@@ -409,6 +413,13 @@ Every new integration in `hindsight-integrations/` must satisfy all of the follo
 4. **Follow project code standards** — Python style, type safety, no raw dicts for structured data, no multi-item tuple returns (see `.claude/skills/code-review/SKILL.md`).
 
 If any of these are missing, the integration is incomplete and must not be pushed or merged.
+
+### GitHub Labels
+
+Only use labels that already exist (`gh label list`). Never create one, and never add a label
+that isn't listed — the API silently creates it. Any label outside the allowlist in
+`.github/workflows/label-allowlist.yml` is deleted automatically. Area: `core`, `integration`,
+`integration:<name>`. Blocked on someone else: `waiting-for-external`.
 
 ### Changelogs
 

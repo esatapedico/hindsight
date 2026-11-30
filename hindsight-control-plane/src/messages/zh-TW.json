@@ -485,7 +485,7 @@
     "auditEnabledDescription": "記錄此記憶庫的 retain、recall 與 reflect 操作。僅針對此記憶庫覆寫伺服器預設值。",
     "auditServerDefault": "伺服器預設值（{state}）",
     "defaultTimezoneLabel": "預設時區",
-    "defaultTimezoneDescription": "沒有 UTC 偏移的 retain 時間戳記或內容中的時間按此時區解讀。IANA 名稱，如 Europe/Rome。",
+    "defaultTimezoneDescription": "沒有 UTC 偏移的 retain 時間戳記或內容中的時間按此時區解讀，LLM 讀取記憶時間時也使用此時區。IANA 名稱，如 Europe/Rome。",
     "docStorageEnabledLabel": "儲存文件原文",
     "docStorageEnabledDescription": "保留原始文字（文件原文及區塊）。停用則僅保留衍生事實。僅覆蓋目前記憶庫的伺服器預設值。",
     "docStorageServerDefault": "伺服器預設值（{state}）",
@@ -665,6 +665,7 @@
     "promptBlock": {
       "instructions": "說明",
       "field": {
+        "default_timezone": "時區",
         "entities_allow_free_form": "自由形式實體",
         "entity_labels": "實體標籤",
         "llm_output_language": "語言規則",
@@ -1179,7 +1180,11 @@
     "nextRefreshPaused": "重新整理失敗後暫停",
     "nextRefreshRetrying": "重試中，下次嘗試{time}",
     "nextRefreshRunning": "正在重新整理",
-    "hidePages": "隱藏頁面"
+    "hidePages": "隱藏頁面",
+    "nextRefreshQueued": "排隊中，{time}開始",
+    "nextRefreshQueuedSoon": "排隊中，即將開始",
+    "nextRefreshRetryingSoon": "即將重試",
+    "nextRefreshRetryingNow": "正在重試"
   },
   "cronPreview": {
     "invalid": "無效的 cron 運算式",
@@ -1494,6 +1499,10 @@
     "actionCreatePage": "建立頁面",
     "actionUpdatePageNode": "更新頁面節點",
     "actionDeletePageNode": "刪除頁面節點",
+    "actionCreateKnowledgeBank": "建立知識庫",
+    "actionDeleteKnowledgeBank": "刪除知識庫",
+    "actionIngestKnowledgeText": "匯入知識文字",
+    "actionDeleteKnowledgeDocument": "刪除知識文件",
     "actionFileRetain": "上傳檔案",
     "actionUpdateMemory": "更新記憶",
     "actionUpdateDocument": "更新文件",
@@ -2234,7 +2243,8 @@
       },
       "stats": {
         "fetch": "取得統計資料失敗",
-        "memoriesTimeseries": "取得記憶時間序列失敗"
+        "memoriesTimeseries": "取得記憶時間序列失敗",
+        "summary": "取得統計摘要失敗"
       },
       "version": {
         "fetch": "取得版本失敗"
@@ -2368,6 +2378,7 @@
     "fallbackDocUnreadable": "無法讀取已儲存的文件",
     "fallbackOpsFailed": "增量操作呼叫失敗",
     "fallbackOpsAllSkipped": "所有增量操作均遭拒絕",
+    "fallbackGroundingGone": "頁面引用的所有事實均已不存在",
     "outcomeWritten": "寫入新內容",
     "outcomePreserved": "沒有新事實，保留內容",
     "outcomeFailed": "結果為空，重新整理失敗",
@@ -2393,7 +2404,11 @@
     "paused": "已暫停",
     "pausedTitle": "上次重新整理失敗，此模型不再自動更新——手動重新整理即可恢復",
     "retrying": "重試中",
-    "retryingTitle": "上次嘗試失敗，已排入下一次嘗試——只有這次也失敗才會停止自動重新整理"
+    "retryingTitle": "上次嘗試失敗，已排入下一次嘗試——只有這次也失敗才會停止自動重新整理",
+    "queued": "排隊中",
+    "queuedTitle": "重新整理已排入佇列，將在「下次重新整理」所示時間執行——沒有任何失敗",
+    "refreshing": "重新整理中",
+    "refreshingTitle": "正在執行重新整理"
   },
   "documentHistory": {
     "explainer": "每次變更對此文件的事實和觀察做了什麼。觀察會被重建而非保留版本：變更刪除的觀察，這裡的 ID 是唯一痕跡。歷史由銀行的操作重建，因此同步保留和關閉自動整合時的變更不會列出。展開一列查看 ID；將滑鼠停在 ID 上可在其他列中找到它。",
@@ -2539,6 +2554,7 @@
       "size": "大小",
       "contentType": "內容類型",
       "filename": "檔案名稱",
+      "documentId": "文件 ID",
       "created": "建立時間",
       "updated": "更新時間",
       "failedTitle": "無法匯入此文件",
@@ -2644,7 +2660,7 @@
       "tagsHelp": "以逗號分隔。搜尋可依標籤篩選。",
       "filenameLabel": "檔案名稱",
       "filenamePlaceholder": "預設:文件 ID.md",
-      "uploadHint": "PDF 頁面和圖片以影像嵌入,音訊和影片以短片段嵌入。伺服器無法接收的檔案會在這裡顯示原因。",
+      "uploadHint": "支援 PDF、圖片、音訊、影片、文字和 Markdown、Word、PowerPoint、Excel、HTML 和 EPUB。PDF 頁面和圖片以影像嵌入,音訊和影片以短片段嵌入。伺服器無法接收的檔案會在這裡顯示原因。",
       "allTagsLabel": "所有檔案的標籤",
       "applyToAll": "全部套用",
       "editFile": "編輯此檔案的標籤和 ID",
@@ -2803,5 +2819,77 @@
     "filesMode": "檔案",
     "constellationMode": "星圖",
     "sourcesLegend": "來源"
+  },
+  "wrapped": {
+    "brand": "Hindsight Wrapped",
+    "bannerTitle": "用記憶回顧你的 {period}",
+    "dialogLabel": "Hindsight Wrapped",
+    "close": "關閉",
+    "previous": "上一頁",
+    "next": "下一頁",
+    "loading": "正在倒帶 {period}…",
+    "error": "無法載入這個時間範圍。",
+    "emptyTitle": "{period} 沒有記憶",
+    "emptyBody": "等你的記憶庫有了記憶再來看看。",
+    "introKicker": "Hindsight Wrapped",
+    "introBody": "這是你的記憶庫記住的內容。",
+    "memoriesLead": "你的記憶庫建立了",
+    "memoriesTitle": "則記憶",
+    "memoriesBody": "來自 {documents} 份文件的 {facts} 則事實與 {observations} 則觀察。",
+    "memoriesBodyNoDocuments": "{facts} 則事實與 {observations} 則觀察。",
+    "rhythmTitle": "你的節奏",
+    "activeDays": "活躍天數",
+    "longestStreak": "天連續",
+    "busiestDay": "最忙的一天：{day}，共 {count, number} 則記憶。",
+    "namesTitle": "你常想到的名字",
+    "personaLead": "記憶湧來的時候，你是",
+    "persona": {
+      "nightOwl": {
+        "title": "夜貓子",
+        "body": "大多數記憶出現在 {hour}:00 左右。好點子總在夜裡來。"
+      },
+      "earlyBird": {
+        "title": "早起鳥",
+        "body": "大多數記憶出現在 {hour}:00 左右，在世界醒來之前。"
+      },
+      "nineToFive": {
+        "title": "上午專注型",
+        "body": "大多數記憶出現在 {hour}:00 左右。午餐前專心工作。"
+      },
+      "afternoon": {
+        "title": "午後建造者",
+        "body": "大多數記憶出現在 {hour}:00 左右。午餐後進入狀態。"
+      },
+      "evening": {
+        "title": "傍晚思考者",
+        "body": "大多數記憶出現在 {hour}:00 左右，在一天放慢的時候。"
+      }
+    },
+    "agentLead": "你最常用的程式助手",
+    "agentBody": "一起建立了 {count} 則記憶。",
+    "beliefLead": "你的記憶最確信的事",
+    "beliefBody": "有 {count} 則事實支持。",
+    "firstLead": "一切的開始",
+    "documents": "文件",
+    "agentShort": "最常用助手",
+    "shareTitle": "你的卡片，可以發佈了",
+    "download": "下載",
+    "postOnX": "發布到 X",
+    "postOnLinkedIn": "發布到 LinkedIn",
+    "shareMore": "更多…",
+    "postHintCopied": "卡片已複製。在貼文裡按 {keys} 加入。",
+    "postHintCopiedTouch": "卡片已複製。在貼文裡長按，然後選擇貼上。",
+    "postHintDownloaded": "卡片已下載，附到你的貼文裡。",
+    "postHintBlocked": "瀏覽器封鎖了新分頁。請允許此頁面的彈出視窗後再試一次。",
+    "postText": "我在 Hindsight 的 {year} 年：{count, number} 則記憶",
+    "pill": "Wrapped {year}",
+    "cardTagline": "我的記憶年度回顧",
+    "observations": "觀察",
+    "peakAt": "高峰 {hour}:00",
+    "busiestOn": "則記憶（{date}）",
+    "introBanks": "來自 {count} 個記憶庫",
+    "banksLead": "你的記憶存放在",
+    "banksTitle": "個記憶庫",
+    "memoriesCount": "{count} 則記憶"
   }
 }

@@ -485,7 +485,7 @@
     "auditEnabledDescription": "Retain-, Recall- und Reflect-Operationen für diesen Speicher aufzeichnen. Überschreibt die Server-Voreinstellung nur für diesen Speicher.",
     "auditServerDefault": "Server-Voreinstellung ({state})",
     "defaultTimezoneLabel": "Standard-Zeitzone",
-    "defaultTimezoneDescription": "Zone für einen Retain-Zeitstempel oder eine Uhrzeit im Inhalt ohne UTC-Offset. IANA-Name wie Europe/Rome.",
+    "defaultTimezoneDescription": "Zone für einen Retain-Zeitstempel oder eine Uhrzeit im Inhalt ohne UTC-Offset, und die Zone, in der das LLM Zeiten von Erinnerungen liest. IANA-Name wie Europe/Rome.",
     "docStorageEnabledLabel": "Dokumenttext speichern",
     "docStorageEnabledDescription": "Rohquelltext beibehalten (Originaldokumente und Chunks). Deaktivieren, um nur abgeleitete Fakten zu behalten. Überschreibt den Serverstandard nur für diese Bank.",
     "docStorageServerDefault": "Serverstandard ({state})",
@@ -665,6 +665,7 @@
     "promptBlock": {
       "instructions": "Anweisungen",
       "field": {
+        "default_timezone": "Zeitzone",
         "entities_allow_free_form": "Freiform-Entitäten",
         "entity_labels": "Entitäts-Labels",
         "llm_output_language": "Sprachregel",
@@ -1179,7 +1180,11 @@
     "nextRefreshPaused": "pausiert nach fehlgeschlagener Aktualisierung",
     "nextRefreshRetrying": "Wiederholung, nächster Versuch {time}",
     "nextRefreshRunning": "wird gerade aktualisiert",
-    "hidePages": "Seiten ausblenden"
+    "hidePages": "Seiten ausblenden",
+    "nextRefreshQueued": "in Warteschlange, startet {time}",
+    "nextRefreshQueuedSoon": "in Warteschlange, startet in Kürze",
+    "nextRefreshRetryingSoon": "Wiederholung in Kürze",
+    "nextRefreshRetryingNow": "wird gerade wiederholt"
   },
   "cronPreview": {
     "invalid": "Ungültiger Cron-Ausdruck",
@@ -1494,6 +1499,10 @@
     "actionCreatePage": "Seite erstellen",
     "actionUpdatePageNode": "Seitenknoten aktualisieren",
     "actionDeletePageNode": "Seitenknoten löschen",
+    "actionCreateKnowledgeBank": "Wissensbank erstellen",
+    "actionDeleteKnowledgeBank": "Wissensbank löschen",
+    "actionIngestKnowledgeText": "Wissenstext aufnehmen",
+    "actionDeleteKnowledgeDocument": "Wissensdokument löschen",
     "actionFileRetain": "Datei hochladen",
     "actionUpdateMemory": "Erinnerung aktualisieren",
     "actionUpdateDocument": "Dokument aktualisieren",
@@ -2234,7 +2243,8 @@
       },
       "stats": {
         "fetch": "Statistiken konnten nicht abgerufen werden",
-        "memoriesTimeseries": "Zeitreihe der Erinnerungen konnte nicht abgerufen werden"
+        "memoriesTimeseries": "Zeitreihe der Erinnerungen konnte nicht abgerufen werden",
+        "summary": "Statistikzusammenfassung konnte nicht geladen werden"
       },
       "version": {
         "fetch": "Version konnte nicht abgerufen werden"
@@ -2368,6 +2378,7 @@
     "fallbackDocUnreadable": "Das gespeicherte Dokument war nicht lesbar",
     "fallbackOpsFailed": "Der Aufruf der Delta-Operationen ist fehlgeschlagen",
     "fallbackOpsAllSkipped": "Jede Delta-Operation wurde abgelehnt",
+    "fallbackGroundingGone": "Keiner der zitierten Fakten der Seite existiert mehr",
     "outcomeWritten": "Neuer Inhalt geschrieben",
     "outcomePreserved": "Keine neuen Fakten, Inhalt behalten",
     "outcomeFailed": "Leeres Ergebnis, Aktualisierung schlägt fehl",
@@ -2393,7 +2404,11 @@
     "paused": "Pausiert",
     "pausedTitle": "Die letzte Aktualisierung ist fehlgeschlagen, daher aktualisiert sich dieses Modell nicht mehr selbst – aktualisieren Sie es, um fortzufahren",
     "retrying": "Wiederholung",
-    "retryingTitle": "Der letzte Versuch ist fehlgeschlagen, ein weiterer steht an – automatische Aktualisierungen stoppen nur, wenn auch dieser fehlschlägt"
+    "retryingTitle": "Der letzte Versuch ist fehlgeschlagen, ein weiterer steht an – automatische Aktualisierungen stoppen nur, wenn auch dieser fehlschlägt",
+    "queued": "In Warteschlange",
+    "queuedTitle": "Eine Aktualisierung steht an und läuft zur unter „Nächste Aktualisierung“ angegebenen Zeit – nichts ist fehlgeschlagen",
+    "refreshing": "Wird aktualisiert",
+    "refreshingTitle": "Eine Aktualisierung läuft gerade"
   },
   "documentHistory": {
     "explainer": "Was jede Änderung an den Fakten und Beobachtungen dieses Dokuments bewirkt hat. Beobachtungen werden neu aufgebaut, nicht versioniert: Entfernt eine Änderung eine, ist ihre ID hier die einzige Spur. Aus den Vorgängen der Bank rekonstruiert, daher fehlen synchrone Retains und Änderungen bei deaktivierter Auto-Konsolidierung. Zeile aufklappen für die IDs; über eine ID fahren, um sie in anderen Zeilen zu finden.",
@@ -2539,6 +2554,7 @@
       "size": "Größe",
       "contentType": "Inhaltstyp",
       "filename": "Dateiname",
+      "documentId": "Dokument-ID",
       "created": "Erstellt",
       "updated": "Aktualisiert",
       "failedTitle": "Dieses Dokument konnte nicht aufgenommen werden",
@@ -2644,7 +2660,7 @@
       "tagsHelp": "Kommagetrennt. Die Suche kann danach filtern.",
       "filenameLabel": "Dateiname",
       "filenamePlaceholder": "Standard: Dokument-ID.md",
-      "uploadHint": "PDF-Seiten und Bilder werden als Bilder eingebettet, Audio und Video in kurzen Ausschnitten. Kann der Server eine Datei nicht annehmen, steht der Grund hier.",
+      "uploadHint": "PDF, Bilder, Audio, Video, Text und Markdown, Word, PowerPoint, Excel, HTML und EPUB. PDF-Seiten und Bilder werden als Bilder eingebettet, Audio und Video in kurzen Ausschnitten. Kann der Server eine Datei nicht annehmen, steht der Grund hier.",
       "allTagsLabel": "Tags für alle Dateien",
       "applyToAll": "Auf alle anwenden",
       "editFile": "Tags und ID dieser Datei bearbeiten",
@@ -2803,5 +2819,77 @@
     "filesMode": "Dateien",
     "constellationMode": "Konstellation",
     "sourcesLegend": "Quellen"
+  },
+  "wrapped": {
+    "brand": "Hindsight Wrapped",
+    "bannerTitle": "Dein {period} in Erinnerungen",
+    "dialogLabel": "Hindsight Wrapped",
+    "close": "Schließen",
+    "previous": "Zurück",
+    "next": "Weiter",
+    "loading": "{period} wird zurückgespult…",
+    "error": "Dieser Zeitraum konnte nicht geladen werden.",
+    "emptyTitle": "Keine Erinnerungen in {period}",
+    "emptyBody": "Komm wieder, sobald deine Banks Erinnerungen haben.",
+    "introKicker": "Hindsight Wrapped",
+    "introBody": "Das haben deine Banks behalten.",
+    "memoriesLead": "Deine Banks haben",
+    "memoriesTitle": "{count, plural, one {Erinnerung} other {Erinnerungen}}",
+    "memoriesBody": "{facts} Fakten und {observations} Beobachtungen aus {documents} Dokumenten.",
+    "memoriesBodyNoDocuments": "{facts} Fakten und {observations} Beobachtungen.",
+    "rhythmTitle": "Dein Rhythmus",
+    "activeDays": "{count, plural, one {aktiver Tag} other {aktive Tage}}",
+    "longestStreak": "Tage am Stück",
+    "busiestDay": "Aktivster Tag: {day}, mit {count, plural, one {# Erinnerung} other {# Erinnerungen}}.",
+    "namesTitle": "Die Namen in deinem Kopf",
+    "personaLead": "Wenn die Erinnerungen flossen, warst du",
+    "persona": {
+      "nightOwl": {
+        "title": "Eine Nachteule",
+        "body": "Die meisten Erinnerungen kamen gegen {hour}:00. Die besten Ideen kommen nach Einbruch der Dunkelheit."
+      },
+      "earlyBird": {
+        "title": "Ein Frühaufsteher",
+        "body": "Die meisten Erinnerungen kamen gegen {hour}:00, bevor die Welt aufwachte."
+      },
+      "nineToFive": {
+        "title": "Ein Morgenmensch",
+        "body": "Die meisten Erinnerungen kamen gegen {hour}:00. Konzentriert arbeiten vor dem Mittag."
+      },
+      "afternoon": {
+        "title": "Ein Nachmittags-Macher",
+        "body": "Die meisten Erinnerungen kamen gegen {hour}:00. Nach dem Mittag läuft es bei dir."
+      },
+      "evening": {
+        "title": "Ein Abend-Denker",
+        "body": "Die meisten Erinnerungen kamen gegen {hour}:00, wenn der Tag ausklingt."
+      }
+    },
+    "agentLead": "Dein Top-Coding-Agent",
+    "agentBody": "{count, plural, one {# Erinnerung} other {# Erinnerungen}} gemeinsam geschaffen.",
+    "beliefLead": "Worin sich dein Gedächtnis am sichersten ist",
+    "beliefBody": "Gestützt auf {count, plural, one {# Fakt} other {# Fakten}}.",
+    "firstLead": "Wo alles begann",
+    "documents": "{count, plural, one {Dokument} other {Dokumente}}",
+    "agentShort": "Top-Agent",
+    "shareTitle": "Deine Karte, bereit zum Posten",
+    "download": "Herunterladen",
+    "postOnX": "Auf X posten",
+    "postOnLinkedIn": "Auf LinkedIn posten",
+    "shareMore": "Mehr…",
+    "postHintCopied": "Karte kopiert. Drück {keys} in deinem Post, um sie einzufügen.",
+    "postHintCopiedTouch": "Karte kopiert. Tippe lange in deinen Post und wähle Einfügen.",
+    "postHintDownloaded": "Karte heruntergeladen. Hänge sie an deinen Post an.",
+    "postHintBlocked": "Dein Browser hat den neuen Tab blockiert. Erlaube Pop-ups für diese Seite und versuch es noch einmal.",
+    "postText": "Mein {year} in Erinnerungen: {count, plural, one {# Erinnerung} other {# Erinnerungen}} mit Hindsight.",
+    "pill": "Wrapped {year}",
+    "cardTagline": "Mein Jahr in Erinnerungen",
+    "observations": "{count, plural, one {Beobachtung} other {Beobachtungen}}",
+    "peakAt": "Spitze um {hour}:00",
+    "busiestOn": "{count, plural, one {Erinnerung} other {Erinnerungen}} am {date}",
+    "introBanks": "{count, plural, one {Über # Bank} other {Über # Banks}}",
+    "banksLead": "Dein Gedächtnis lebte in",
+    "banksTitle": "{count, plural, one {Bank} other {Banks}}",
+    "memoriesCount": "{count, plural, one {# Erinnerung} other {# Erinnerungen}}"
   }
 }

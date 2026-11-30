@@ -517,11 +517,9 @@ describe("buildRetainRequest", () => {
       documentId: "openclaw:agent:main:main",
       context: DEFAULT_RETAIN_CONTEXT,
       metadata: {
-        retained_at: expect.any(String),
-        message_count: "2",
+        // Append: no per-call values, or each turn rewrites the session's earlier memories (#6241).
         source: "openclaw",
         retention_scope: "turn",
-        turn_index: "1",
         session_key: "agent:main:main",
         agent_id: "main",
         provider: "discord",
@@ -1328,6 +1326,7 @@ describe("session identity helpers", () => {
   it("parses Control UI Dashboard sessions", () => {
     expect(parseSessionKey("agent:main:dashboard:12345678-90ab-cdef-1234-567890abcdef")).toEqual({
       agentId: "main",
+      channel: "dashboard",
     });
   });
 
@@ -1492,7 +1491,7 @@ describe("session identity helpers", () => {
       sessionKey: "agent:main:dashboard:12345678-90ab-cdef-1234-567890abcdef",
       agentId: "main",
       messageProvider: "webchat",
-      channelId: undefined,
+      channelId: "dashboard",
       senderId: "agent-user:main",
     });
   });

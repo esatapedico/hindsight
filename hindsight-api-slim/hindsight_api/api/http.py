@@ -21,14 +21,14 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from enum import StrEnum
 from types import FrameType
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 from urllib.parse import quote, unquote
 
 import orjson
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from hindsight_api.api.admission import AdmissionAbandoned, AdmissionRejected, build_controller_from_config
+from hindsight_api.api.admission import admit_for, build_controller_from_config
 from hindsight_api.api.content_disposition import content_disposition
 from hindsight_api.api.disconnect import ClientDisconnectCancellationMiddleware, get_scope_cancellation_token
 from hindsight_api.api.gzip_offload import OffloadingGZipMiddleware
@@ -48,6 +48,7 @@ from hindsight_api.engine.document_history import DocumentHistoryResponse
 from hindsight_api.engine.llm_trace import LLMCallType, LLMRequestListResponse, LLMRequestStatsResponse, LLMStatsSplit
 from hindsight_api.engine.observation_tree import TreeFolder
 from hindsight_api.extensions import AuthenticationError, PrecheckContext, PrecheckOperation
+from hindsight_api.pagination import TRIM_TO_GRAPH, TRIM_TO_PAGE, trim_to
 
 
 def _parse_metadata(metadata: Any) -> dict[str, Any]:
@@ -761,6 +762,7 @@ class RecallResult(BaseModel):
     source_fact_ids: list[str] | None = (
         None  # IDs of source facts (observation type only, when source_facts is enabled)
     )
+    proof_count: int | None = None  # How many facts back this observation (observation type only)
     scores: RecallScores | None = None  # Per-stage recall scores (final/reranker/semantic/text)
     attachments: list["ChunkAttachment"] | None = Field(
         default=None,
@@ -2764,8 +2766,8 @@ class DryRunExtractRequest(BaseModel):
         default=None,
         deprecated=True,
         description=(
-            "Deprecated: describe the speaker in `context` instead. Narrator override (memory owner) "
-            "primed in the prompt; still honored for backwards compatibility."
+            "Deprecated and ignored: real retain never primes a narrator, so neither does the dry run. "
+            "Describe the speaker in `context` instead. Still accepted so old callers don't fail."
         ),
     )
     strategy: str | None = Field(
@@ -3353,6 +3355,53 @@ class MemoriesTimeseriesResponse(BaseModel):
     buckets: list[MemoryTimeseriesBucket] = Field(
         default_factory=list,
         description="Per-bucket counts, always returned fully padded for the requested period.",
+    )
+
+
+class SummaryCount(BaseModel):
+    """A name and how often it appears in the window."""
+
+    name: str
+    count: int
+
+
+class SummaryMemory(BaseModel):
+    """One memory quoted by a stats summary."""
+
+    text: str
+    time: datetime = Field(description="When it happened: mentioned_at, else created_at.")
+    proof_count: int | None = Field(default=None, description="Facts backing it (observations only).")
+
+
+class StatsSummaryResponse(BaseModel):
+    """A bank's window summed up in the database: what a year-in-numbers view needs."""
+
+    bank_id: str
+    start_date: str
+    end_date: str
+    hours: list[MemoryTimeseriesBucket] = Field(
+        default_factory=list,
+        description="Memories per UTC hour by fact type, on mentioned_at (else created_at). Only hours that "
+        "have memories, so a client can regroup them into its own time zone's days and hours.",
+    )
+    documents: int | None = Field(
+        default=None, description="Documents created in the window; null when the store can't say."
+    )
+    harnesses: list[SummaryCount] | None = Field(
+        default=None,
+        description="Those documents per coding agent (`harness:<id>` tag), most first; null when the store can't say.",
+    )
+    entities: list[SummaryCount] | None = Field(
+        default=None,
+        description="The entities most memories in the window mention, most first; null when the store can't say.",
+    )
+    strongest_observation: SummaryMemory | None = Field(
+        default=None,
+        description="The window's observation backed by the most facts; null when there is none or the store "
+        "can't say.",
+    )
+    first_memory: SummaryMemory | None = Field(
+        default=None, description="The window's earliest memory; null when there is none or the store can't say."
     )
 
 
@@ -4892,49 +4941,18 @@ def _register_routes(app: FastAPI):
 
     app.state.resolve_bank_alias = _resolve_bank_alias
 
+    async def _refuse_knowledge_bank(request: Request, bank_id: str) -> None:
+        """The route class's knowledge-bank refusal for memory-bank routes (see ``unknown_params``)."""
+        await app.state.memory.refuse_knowledge_bank(
+            bank_id,
+            request_context=get_request_context(request, request.headers.get("authorization")),
+        )
+
+    app.state.refuse_knowledge_bank = _refuse_knowledge_bank
+
     from hindsight_api.knowledge.routes import build_router as _build_knowledge_router
 
     app.include_router(_build_knowledge_router(get_request_context))
-
-    def admit_for(operation: PrecheckOperation):
-        """Build a FastAPI dependency that holds an admission permit for the request.
-
-        Yield-style so the permit is held for the whole request and released once the
-        response has been produced. Declared alongside ``precheck_for`` on the heavy
-        routes: FastAPI resolves dependencies before deserialising the body, so an
-        overloaded server refuses without ever reading the payload.
-
-        Returns 503 with ``Retry-After`` rather than queueing indefinitely — see
-        :mod:`hindsight_api.api.admission` for why the wait, not the concurrency, is
-        the thing worth bounding.
-        """
-
-        async def _admit_dep(request: Request):
-            controller = getattr(app.state, "admission", None)
-            if controller is None:
-                yield
-                return
-            # Recall, reflect and the retain POST carry a disconnect token (see
-            # api/disconnect.py). A queued request whose client has gone gives up its
-            # place immediately, which is what makes a patient deadline affordable.
-            # Retain joined them in #4526: before that its lane kept the place of a
-            # caller that had already hung up, because this returned None for it.
-            abandoned = get_scope_cancellation_token(request.scope)
-            try:
-                async with controller.admit(str(operation), abandoned=abandoned):
-                    yield
-            except AdmissionAbandoned:
-                # Nobody left to answer. Close the request without spending a slot
-                # or building a response.
-                raise HTTPException(status_code=499, detail="client disconnected while queued") from None
-            except AdmissionRejected as e:
-                raise HTTPException(
-                    status_code=503,
-                    detail=(f"Server is at capacity for '{e.lane}' ({e.limit} concurrent); try again shortly."),
-                    headers={"Retry-After": str(e.retry_after_seconds)},
-                ) from None
-
-        return _admit_dep
 
     def precheck_for(operation: PrecheckOperation):
         """
@@ -5166,7 +5184,11 @@ def _register_routes(app: FastAPI):
         http_request: Request,
         bank_id: str,
         type: str | None = None,
-        limit: int = Query(default=1000, ge=0),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of memories to return. Values above 5000 are trimmed to 5000."),
+            TRIM_TO_GRAPH,
+        ] = 1000,
         q: str | None = Query(None, description=_MEMORY_Q_DESCRIPTION),
         tags: list[str] | None = Query(None),
         tags_match: TagsMatch = "all_strict",
@@ -5243,7 +5265,11 @@ def _register_routes(app: FastAPI):
         ),
         start_date: str | None = Query(None, description="Filter from this ISO datetime (inclusive)"),
         end_date: str | None = Query(None, description="Filter until this ISO datetime (exclusive)"),
-        limit: int = Query(default=100, ge=0),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of memories to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -5362,7 +5388,6 @@ def _register_routes(app: FastAPI):
                 event_date=body.timestamp,
                 strategy=body.strategy,
                 overrides=overrides,
-                agent_name=body.agent_name,
                 request_context=request_context,
             )
         except ValueError as e:
@@ -5701,6 +5726,7 @@ def _register_routes(app: FastAPI):
                     chunk_id=fact.chunk_id,
                     tags=fact.tags,
                     source_fact_ids=fact.source_fact_ids,
+                    proof_count=fact.proof_count,
                     scores=fact.scores,
                 )
 
@@ -6013,7 +6039,11 @@ def _register_routes(app: FastAPI):
     )
     async def api_list_banks(
         q: str | None = Query(None, description="Case-insensitive substring filter on bank ID or name (e.g. 'alice')"),
-        limit: int = Query(default=100, ge=0, description="Maximum number of banks to return"),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of banks to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -6159,6 +6189,61 @@ def _register_routes(app: FastAPI):
             raise _internal_error(e, f"/v1/default/banks/{bank_id}/stats/memories-timeseries")
 
     @app.get(
+        "/v1/default/banks/{bank_id}/stats/summary",
+        response_model=StatsSummaryResponse,
+        summary="Memories over a window, summed up",
+        description="Aggregates of a bank's memories and documents between two dates, computed in the database: "
+        "counts per UTC hour by fact type, documents and their coding agents, the most mentioned entities, "
+        "the strongest observation and the first memory. No memory list crosses the wire. Every answer but the "
+        "hours is optional: null when the memory store can't give it within bounded work.",
+        operation_id="get_stats_summary",
+        tags=["Banks"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_stats_summary(
+        bank_id: str,
+        start_date: datetime = Query(description="ISO-8601, inclusive."),
+        end_date: datetime = Query(description="ISO-8601, exclusive."),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            data = await app.state.memory.get_stats_summary(
+                bank_id,
+                start=start_date if start_date.tzinfo else start_date.replace(tzinfo=timezone.utc),
+                end=end_date if end_date.tzinfo else end_date.replace(tzinfo=timezone.utc),
+                request_context=request_context,
+            )
+            agg = data.aggregates
+            strongest, first = agg.strongest_observation, agg.first_memory
+            return StatsSummaryResponse(
+                bank_id=data.bank_id,
+                start_date=data.start_date,
+                end_date=data.end_date,
+                hours=[MemoryTimeseriesBucket(**h.as_dict()) for h in data.hours],
+                documents=agg.documents,
+                harnesses=None
+                if agg.harnesses is None
+                else [SummaryCount(name=h.name, count=h.count) for h in agg.harnesses],
+                entities=None
+                if agg.entities is None
+                else [SummaryCount(name=e.name, count=e.count) for e in agg.entities],
+                strongest_observation=SummaryMemory(
+                    text=strongest.text, time=strongest.time, proof_count=strongest.proof_count
+                )
+                if strongest
+                else None,
+                first_memory=SummaryMemory(text=first.text, time=first.time) if first else None,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/stats/summary")
+
+    @app.get(
         "/v1/default/banks/{bank_id}/entities",
         response_model=EntityListResponse,
         summary="List entities",
@@ -6169,7 +6254,11 @@ def _register_routes(app: FastAPI):
     )
     async def api_list_entities(
         bank_id: str,
-        limit: int = Query(default=100, ge=0, description="Maximum number of entities to return"),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of entities to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0, description="Offset for pagination"),
         tags: list[str] | None = Query(
             default=None,
@@ -6265,7 +6354,14 @@ def _register_routes(app: FastAPI):
     )
     async def api_entity_graph(
         bank_id: str,
-        limit: int = Query(default=1000, ge=0, description="Maximum number of co-occurrence edges to return"),
+        limit: Annotated[
+            int,
+            Query(
+                ge=0,
+                description="Maximum number of co-occurrence edges to return. Values above 5000 are trimmed to 5000.",
+            ),
+            TRIM_TO_GRAPH,
+        ] = 1000,
         min_count: int = Query(default=1, description="Minimum cooccurrence_count to include an edge"),
         tags: list[str] | None = Query(
             default=None,
@@ -6391,15 +6487,22 @@ def _register_routes(app: FastAPI):
         bank_id: str,
         tags_filter: list[str] | None = Query(None, alias="tags", description="Filter by tags"),
         tags_match: Literal["any", "all", "exact"] = Query("any", description="How to match tags"),
-        detail: Literal["metadata", "content", "full"] = Query(
+        detail: Literal["basic", "metadata", "content", "full"] = Query(
             "metadata",
             description=(
-                "Detail level: 'metadata' (names/tags/staleness — the default), "
+                "Detail level: 'basic' (names/tags, no staleness — skips a scan of each model's memories), "
+                "'metadata' (names/tags/staleness — the default), "
                 "'content' (adds content/config), 'full' (includes reflect_response). "
                 "Content is opt-in: it is returned only when explicitly requested."
             ),
         ),
-        limit: int = Query(100, ge=1, le=1000),
+        limit: Annotated[
+            int,
+            Query(
+                ge=1, description="Maximum number of mental models to return. Values above 1000 are trimmed to 1000."
+            ),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(0, ge=0),
         exclude_pages: bool = Query(
             False,
@@ -6428,10 +6531,12 @@ def _register_routes(app: FastAPI):
                 bank_id=bank_id,
                 tags=tags_filter,
                 tags_match=tags_match,
-                detail=detail,
+                # 'basic' is 'metadata' minus is_stale: the staleness check scans every
+                # model's scope, which dominates the request on large banks (#6258).
+                detail="metadata" if detail == "basic" else detail,
                 limit=limit,
                 offset=offset,
-                with_staleness=True,
+                with_staleness=detail != "basic",
                 exclude_pages=exclude_pages or exclude_knowledge_pages,
                 request_context=request_context,
             )
@@ -6459,9 +6564,16 @@ def _register_routes(app: FastAPI):
     async def api_get_mental_model(
         bank_id: str,
         mental_model_id: str,
-        detail: Literal["metadata", "content", "full"] = Query(
+        # 'basic' is accepted so both mental-model endpoints share one detail enum:
+        # the Rust client names an inline query enum by its title, so two different
+        # value sets under "Detail" collapse into one type that rejects the other's
+        # values. A single read only checks staleness at 'full', so 'basic' == 'metadata'.
+        detail: Literal["basic", "metadata", "content", "full"] = Query(
             "full",
-            description="Detail level: 'metadata' (names/tags only), 'content' (adds content/config), 'full' (includes reflect_response)",
+            description=(
+                "Detail level: 'basic'/'metadata' (names/tags only), 'content' (adds content/config), "
+                "'full' (includes reflect_response and is_stale)"
+            ),
         ),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -6470,7 +6582,7 @@ def _register_routes(app: FastAPI):
             mental_model = await app.state.memory.get_mental_model(
                 bank_id=bank_id,
                 mental_model_id=mental_model_id,
-                detail=detail,
+                detail="metadata" if detail == "basic" else detail,
                 request_context=request_context,
             )
             if mental_model is None:
@@ -6818,12 +6930,25 @@ def _register_routes(app: FastAPI):
     async def api_page_tree(
         bank_id: str,
         tag_filter: PageTagFilter = Depends(_page_tag_filter),
+        # Own title, so generated clients give it its own type rather than merging it
+        # with the mental-model endpoints' wider "Detail" enum.
+        detail: Literal["basic", "metadata"] = Query(
+            "metadata",
+            title="Page Tree Detail",
+            description=(
+                "Detail level: 'basic' (no staleness — skips a scan of each page's memories), "
+                "'metadata' (adds is_stale — the default)."
+            ),
+        ),
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Return the folder/page tree for a bank."""
         try:
             nodes = await app.state.memory.list_page_nodes(
-                bank_id=bank_id, with_staleness=True, tag_filter=tag_filter, request_context=request_context
+                bank_id=bank_id,
+                with_staleness=detail != "basic",
+                tag_filter=tag_filter,
+                request_context=request_context,
             )
             return PageTreeResponse(roots=_build_page_tree(nodes))
         except OperationValidationError as e:
@@ -7022,7 +7147,9 @@ def _register_routes(app: FastAPI):
     async def api_search_pages(
         bank_id: str,
         q: str = Query(..., description="Search query", min_length=1),
-        limit: int = Query(10, ge=1, le=50, description="Maximum results to return"),
+        limit: Annotated[
+            int, Query(ge=1, description="Maximum results to return. Values above 50 are trimmed to 50."), trim_to(50)
+        ] = 10,
         tag_filter: PageTagFilter = Depends(_page_tag_filter),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -7221,7 +7348,11 @@ def _register_routes(app: FastAPI):
             description="How tagged directives match the requested scope. Untagged/global directives are included.",
         ),
         active_only: bool = Query(True, description="Only return active directives"),
-        limit: int = Query(100, ge=1, le=1000),
+        limit: Annotated[
+            int,
+            Query(ge=1, description="Maximum number of directives to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(0, ge=0),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -7425,7 +7556,11 @@ def _register_routes(app: FastAPI):
         ),
         start_date: str | None = Query(None, description="Filter from this ISO datetime (inclusive)"),
         end_date: str | None = Query(None, description="Filter until this ISO datetime (exclusive)"),
-        limit: int = Query(default=100, ge=0),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of documents to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -7477,7 +7612,11 @@ def _register_routes(app: FastAPI):
     async def api_list_document_chunks(
         bank_id: str,
         document_id: str,
-        limit: int = Query(default=100, ge=1, le=1000, description="Maximum number of chunks to return"),
+        limit: Annotated[
+            int,
+            Query(ge=1, description="Maximum number of chunks to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -7545,7 +7684,11 @@ def _register_routes(app: FastAPI):
     async def api_get_document_history(
         bank_id: str,
         document_id: str,
-        limit: int = Query(default=100, ge=1, le=1000, description="Maximum number of operations to read"),
+        limit: Annotated[
+            int,
+            Query(ge=1, description="Maximum number of operations to read. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0, description="Offset for pagination, in operations"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -7665,7 +7808,11 @@ def _register_routes(app: FastAPI):
             default="memories",
             description="Where to read tags from: 'memories' (memory_units, default) or 'mental_models'.",
         ),
-        limit: int = Query(default=100, ge=0, description="Maximum number of tags to return"),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of tags to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -7875,7 +8022,11 @@ def _register_routes(app: FastAPI):
             default=None,
             description="Filter by operation type: retain, consolidation, refresh_mental_model, file_convert_retain, webhook_delivery",
         ),
-        limit: int = Query(default=20, ge=1, le=100, description="Maximum number of operations to return"),
+        limit: Annotated[
+            int,
+            Query(ge=1, description="Maximum number of operations to return. Values above 100 are trimmed to 100."),
+            trim_to(100),
+        ] = 20,
         offset: int = Query(default=0, ge=0, description="Number of operations to skip"),
         exclude_parents: bool = Query(default=False, description="Exclude parent batch operations from results"),
         request_context: RequestContext = Depends(get_request_context),
@@ -9161,7 +9312,11 @@ def _register_routes(app: FastAPI):
     )
     async def api_list_observation_scopes(
         bank_id: str,
-        limit: int = Query(default=100, ge=0, le=1000, description="Maximum number of scopes to return"),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of scopes to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -9499,7 +9654,11 @@ def _register_routes(app: FastAPI):
     )
     async def api_list_webhooks(
         bank_id: str,
-        limit: int = Query(default=100, ge=0, le=1000, description="Maximum number of webhooks to return"),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of webhooks to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -9675,7 +9834,11 @@ def _register_routes(app: FastAPI):
     async def api_list_webhook_deliveries(
         bank_id: str,
         webhook_id: str,
-        limit: int = Query(default=50, le=200, description="Maximum number of deliveries to return"),
+        limit: Annotated[
+            int,
+            Query(ge=1, description="Maximum number of deliveries to return. Values above 200 are trimmed to 200."),
+            trim_to(200),
+        ] = 50,
         cursor: str | None = Query(default=None, description="Pagination cursor (created_at of last item)"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -10247,7 +10410,9 @@ def _register_routes(app: FastAPI):
         transport: str | None = Query(None, description="Filter by transport (http, mcp, system)"),
         start_date: str | None = Query(None, description="Filter from this ISO datetime (inclusive)"),
         end_date: str | None = Query(None, description="Filter until this ISO datetime (exclusive)"),
-        limit: int = Query(50, ge=1, le=500, description="Max items to return"),
+        limit: Annotated[
+            int, Query(ge=1, description="Max items to return. Values above 500 are trimmed to 500."), trim_to(500)
+        ] = 50,
         offset: int = Query(0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -10366,7 +10531,9 @@ def _register_routes(app: FastAPI):
         ),
         start_date: str | None = Query(None, description="Filter from this ISO datetime (inclusive)"),
         end_date: str | None = Query(None, description="Filter until this ISO datetime (exclusive)"),
-        limit: int = Query(50, ge=1, le=500, description="Max items to return"),
+        limit: Annotated[
+            int, Query(ge=1, description="Max items to return. Values above 500 are trimmed to 500."), trim_to(500)
+        ] = 50,
         offset: int = Query(0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):

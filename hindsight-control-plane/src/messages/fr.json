@@ -485,7 +485,7 @@
     "auditEnabledDescription": "Enregistrer les opérations retain, recall et reflect de cette banque. Remplace la valeur par défaut du serveur pour cette banque uniquement.",
     "auditServerDefault": "Valeur par défaut du serveur ({state})",
     "defaultTimezoneLabel": "Fuseau horaire par défaut",
-    "defaultTimezoneDescription": "Fuseau utilisé pour un horodatage de retain, ou une heure du contenu, sans décalage UTC. Nom IANA comme Europe/Rome.",
+    "defaultTimezoneDescription": "Fuseau utilisé pour un horodatage de retain, ou une heure du contenu, sans décalage UTC, et le fuseau dans lequel le LLM lit les heures des souvenirs. Nom IANA comme Europe/Rome.",
     "docStorageEnabledLabel": "Stocker le texte des documents",
     "docStorageEnabledDescription": "Conserver le texte source brut (documents originaux et fragments). Désactivez pour ne conserver que les faits dérivés. Remplace la valeur par défaut du serveur pour cette banque uniquement.",
     "docStorageServerDefault": "Valeur par défaut du serveur ({state})",
@@ -665,6 +665,7 @@
     "promptBlock": {
       "instructions": "Instructions",
       "field": {
+        "default_timezone": "Fuseau horaire",
         "entities_allow_free_form": "Entités libres",
         "entity_labels": "Étiquettes d'entité",
         "llm_output_language": "Règle de langue",
@@ -1179,7 +1180,11 @@
     "nextRefreshPaused": "en pause après un échec",
     "nextRefreshRetrying": "nouvel essai, prochaine tentative {time}",
     "nextRefreshRunning": "actualisation en cours",
-    "hidePages": "Masquer les pages"
+    "hidePages": "Masquer les pages",
+    "nextRefreshQueued": "en file, démarre {time}",
+    "nextRefreshQueuedSoon": "en file, démarre bientôt",
+    "nextRefreshRetryingSoon": "nouvel essai bientôt",
+    "nextRefreshRetryingNow": "nouvel essai en cours"
   },
   "cronPreview": {
     "invalid": "Expression cron non valide",
@@ -1494,6 +1499,10 @@
     "actionCreatePage": "Créer une page",
     "actionUpdatePageNode": "Mettre à jour un nœud de page",
     "actionDeletePageNode": "Supprimer un nœud de page",
+    "actionCreateKnowledgeBank": "Créer une base de connaissances",
+    "actionDeleteKnowledgeBank": "Supprimer une base de connaissances",
+    "actionIngestKnowledgeText": "Ingérer un texte de connaissances",
+    "actionDeleteKnowledgeDocument": "Supprimer un document de connaissances",
     "actionFileRetain": "Téléverser un fichier",
     "actionUpdateMemory": "Mettre à jour un souvenir",
     "actionUpdateDocument": "Mettre à jour un document",
@@ -2234,7 +2243,8 @@
       },
       "stats": {
         "fetch": "Impossible de récupérer les statistiques",
-        "memoriesTimeseries": "Impossible de récupérer la série temporelle des souvenirs"
+        "memoriesTimeseries": "Impossible de récupérer la série temporelle des souvenirs",
+        "summary": "Impossible de récupérer le résumé des statistiques"
       },
       "version": {
         "fetch": "Impossible de récupérer la version"
@@ -2368,6 +2378,7 @@
     "fallbackDocUnreadable": "Le document enregistré était illisible",
     "fallbackOpsFailed": "L'appel des opérations delta a échoué",
     "fallbackOpsAllSkipped": "Toutes les opérations delta ont été rejetées",
+    "fallbackGroundingGone": "Aucun des faits cités par la page n'existe plus",
     "outcomeWritten": "Nouveau contenu écrit",
     "outcomePreserved": "Aucun fait nouveau, contenu conservé",
     "outcomeFailed": "Résultat vide, l'actualisation échoue",
@@ -2393,7 +2404,11 @@
     "paused": "En pause",
     "pausedTitle": "La dernière actualisation a échoué : ce modèle ne s'actualise plus tout seul — actualisez-le pour reprendre",
     "retrying": "Nouvel essai",
-    "retryingTitle": "La dernière tentative a échoué et une autre est en file — les actualisations automatiques ne s'arrêtent que si celle-ci échoue aussi"
+    "retryingTitle": "La dernière tentative a échoué et une autre est en file — les actualisations automatiques ne s'arrêtent que si celle-ci échoue aussi",
+    "queued": "En file",
+    "queuedTitle": "Une actualisation est en file et s'exécutera à l'heure indiquée sous Prochaine actualisation — rien n'a échoué",
+    "refreshing": "Actualisation",
+    "refreshingTitle": "Une actualisation est en cours"
   },
   "documentHistory": {
     "explainer": "Ce que chaque changement a fait aux faits et observations de ce document. Les observations sont reconstruites, pas versionnées : quand un changement en supprime une, son id ici est la seule trace. Reconstruit à partir des opérations de la banque : les retains synchrones et les changements faits avec la consolidation automatique désactivée n'y figurent pas. Dépliez une ligne pour voir les ids ; survolez un id pour le retrouver dans d'autres lignes.",
@@ -2539,6 +2554,7 @@
       "size": "Taille",
       "contentType": "Type de contenu",
       "filename": "Nom du fichier",
+      "documentId": "ID du document",
       "created": "Créé",
       "updated": "Mis à jour",
       "failedTitle": "Ce document n’a pas pu être ingéré",
@@ -2644,7 +2660,7 @@
       "tagsHelp": "Séparés par des virgules. La recherche peut filtrer dessus.",
       "filenameLabel": "Nom du fichier",
       "filenamePlaceholder": "Par défaut : id-du-document.md",
-      "uploadHint": "Les pages PDF et les images sont intégrées comme des images, l’audio et la vidéo par courts segments. Si le serveur refuse un fichier, la raison s’affiche ici.",
+      "uploadHint": "PDF, images, audio, vidéo, texte et Markdown, Word, PowerPoint, Excel, HTML et EPUB. Les pages PDF et les images sont intégrées comme des images, l’audio et la vidéo par courts segments. Si le serveur refuse un fichier, la raison s’affiche ici.",
       "allTagsLabel": "Tags pour tous les fichiers",
       "applyToAll": "Appliquer à tous",
       "editFile": "Modifier les tags et l’ID de ce fichier",
@@ -2803,5 +2819,77 @@
     "filesMode": "Fichiers",
     "constellationMode": "Constellation",
     "sourcesLegend": "sources"
+  },
+  "wrapped": {
+    "brand": "Hindsight Wrapped",
+    "bannerTitle": "Votre {period} en souvenirs",
+    "dialogLabel": "Hindsight Wrapped",
+    "close": "Fermer",
+    "previous": "Précédent",
+    "next": "Suivant",
+    "loading": "Retour sur {period}…",
+    "error": "Impossible de charger cette période.",
+    "emptyTitle": "Aucun souvenir en {period}",
+    "emptyBody": "Reviens quand tes banques auront des souvenirs.",
+    "introKicker": "Hindsight Wrapped",
+    "introBody": "Voici ce dont tes banques se souviennent.",
+    "memoriesLead": "Tes banques ont créé",
+    "memoriesTitle": "{count, plural, one {souvenir} other {souvenirs}}",
+    "memoriesBody": "{facts} faits et {observations} observations, issus de {documents} documents.",
+    "memoriesBodyNoDocuments": "{facts} faits et {observations} observations.",
+    "rhythmTitle": "Votre rythme",
+    "activeDays": "{count, plural, one {jour actif} other {jours actifs}}",
+    "longestStreak": "jours d'affilée",
+    "busiestDay": "Jour le plus actif : {day}, avec {count, plural, one {# souvenir} other {# souvenirs}}.",
+    "namesTitle": "Les noms qui vous occupent",
+    "personaLead": "Quand les souvenirs affluaient, vous étiez",
+    "persona": {
+      "nightOwl": {
+        "title": "Un oiseau de nuit",
+        "body": "La plupart des souvenirs sont arrivés vers {hour}:00. Les meilleures idées viennent la nuit."
+      },
+      "earlyBird": {
+        "title": "Un lève-tôt",
+        "body": "La plupart des souvenirs sont arrivés vers {hour}:00, avant que le monde ne se réveille."
+      },
+      "nineToFive": {
+        "title": "Un esprit du matin",
+        "body": "La plupart des souvenirs sont arrivés vers {hour}:00. Travail de fond avant midi."
+      },
+      "afternoon": {
+        "title": "Un bâtisseur d'après-midi",
+        "body": "La plupart des souvenirs sont arrivés vers {hour}:00. Vous trouvez votre rythme après le déjeuner."
+      },
+      "evening": {
+        "title": "Un penseur du soir",
+        "body": "La plupart des souvenirs sont arrivés vers {hour}:00, quand la journée s'achève."
+      }
+    },
+    "agentLead": "Votre agent de code préféré",
+    "agentBody": "{count, plural, one {# souvenir créé} other {# souvenirs créés}} ensemble.",
+    "beliefLead": "Ce dont ta mémoire est la plus sûre",
+    "beliefBody": "Appuyé par {count, plural, one {# fait} other {# faits}}.",
+    "firstLead": "Là où tout a commencé",
+    "documents": "{count, plural, one {document} other {documents}}",
+    "agentShort": "Agent principal",
+    "shareTitle": "Votre carte, prête à publier",
+    "download": "Télécharger",
+    "postOnX": "Publier sur X",
+    "postOnLinkedIn": "Publier sur LinkedIn",
+    "shareMore": "Plus…",
+    "postHintCopied": "Carte copiée. Appuie sur {keys} dans ton post pour l'ajouter.",
+    "postHintCopiedTouch": "Carte copiée. Appuie longuement dans ton post, puis Coller.",
+    "postHintDownloaded": "Carte téléchargée. Joins-la à ton post.",
+    "postHintBlocked": "Ton navigateur a bloqué le nouvel onglet. Autorise les pop-ups pour cette page et réessaie.",
+    "postText": "Mon {year} en mémoire : {count, plural, one {# souvenir} other {# souvenirs}} avec Hindsight.",
+    "pill": "Wrapped {year}",
+    "cardTagline": "Mon année en souvenirs",
+    "observations": "{count, plural, one {observation} other {observations}}",
+    "peakAt": "Pic à {hour}:00",
+    "busiestOn": "{count, plural, one {souvenir} other {souvenirs}} le {date}",
+    "introBanks": "{count, plural, one {Sur # banque} other {Sur # banques}}",
+    "banksLead": "Ta mémoire a vécu dans",
+    "banksTitle": "{count, plural, one {banque} other {banques}}",
+    "memoriesCount": "{count, plural, one {# souvenir} other {# souvenirs}}"
   }
 }

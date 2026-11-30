@@ -485,7 +485,7 @@
     "auditEnabledDescription": "Record retain, recall and reflect operations for this bank. Overrides the server default for this bank only.",
     "auditServerDefault": "Server Default ({state})",
     "defaultTimezoneLabel": "Default Timezone",
-    "defaultTimezoneDescription": "Zone used for a retain timestamp, or a clock time found in the content, that has no UTC offset. IANA name such as Europe/Rome.",
+    "defaultTimezoneDescription": "Zone used for a retain timestamp, or a clock time found in the content, that has no UTC offset, and the zone the LLM reads memory times in. IANA name such as Europe/Rome.",
     "docStorageEnabledLabel": "Store Document Text",
     "docStorageEnabledDescription": "Persist the raw source text (document originals and chunks). Disable to keep only derived facts. Overrides the server default for this bank only.",
     "docStorageServerDefault": "Server Default ({state})",
@@ -665,6 +665,7 @@
     "promptBlock": {
       "instructions": "Instructions",
       "field": {
+        "default_timezone": "Timezone",
         "entities_allow_free_form": "Free-form entities",
         "entity_labels": "Entity labels",
         "llm_output_language": "Language rule",
@@ -1179,7 +1180,11 @@
     "nextRefreshPaused": "paused after a failed refresh",
     "nextRefreshRetrying": "retrying, next attempt {time}",
     "nextRefreshRunning": "refreshing now",
-    "hidePages": "Hide pages"
+    "hidePages": "Hide pages",
+    "nextRefreshQueued": "queued, starts {time}",
+    "nextRefreshQueuedSoon": "queued, starts shortly",
+    "nextRefreshRetryingSoon": "retrying shortly",
+    "nextRefreshRetryingNow": "retrying now"
   },
   "cronPreview": {
     "invalid": "Invalid cron expression",
@@ -1494,6 +1499,10 @@
     "actionCreatePage": "Create Page",
     "actionUpdatePageNode": "Update Page Node",
     "actionDeletePageNode": "Delete Page Node",
+    "actionCreateKnowledgeBank": "Create Knowledge Bank",
+    "actionDeleteKnowledgeBank": "Delete Knowledge Bank",
+    "actionIngestKnowledgeText": "Ingest Knowledge Text",
+    "actionDeleteKnowledgeDocument": "Delete Knowledge Document",
     "actionFileRetain": "Upload File",
     "actionUpdateMemory": "Update Memory",
     "actionUpdateDocument": "Update Document",
@@ -2234,7 +2243,8 @@
       },
       "stats": {
         "fetch": "Failed to fetch stats",
-        "memoriesTimeseries": "Failed to fetch memories timeseries"
+        "memoriesTimeseries": "Failed to fetch memories timeseries",
+        "summary": "Failed to fetch stats summary"
       },
       "version": {
         "fetch": "Failed to get version"
@@ -2368,6 +2378,7 @@
     "fallbackDocUnreadable": "The stored document could not be read",
     "fallbackOpsFailed": "The delta operations call failed",
     "fallbackOpsAllSkipped": "Every delta operation was rejected",
+    "fallbackGroundingGone": "Every fact the page cited is gone",
     "outcomeWritten": "New content written",
     "outcomePreserved": "No new facts, content kept",
     "outcomeFailed": "Empty result, refresh fails",
@@ -2393,7 +2404,11 @@
     "paused": "Paused",
     "pausedTitle": "The last refresh failed, so this model does not refresh itself any more — refresh it to resume",
     "retrying": "Retrying",
-    "retryingTitle": "The last attempt failed and another is queued — automatic refreshes stop only if this one fails too"
+    "retryingTitle": "The last attempt failed and another is queued — automatic refreshes stop only if this one fails too",
+    "queued": "Queued",
+    "queuedTitle": "A refresh is queued and runs at the time shown under Next refresh — nothing has failed",
+    "refreshing": "Refreshing",
+    "refreshingTitle": "A refresh is running now"
   },
   "documentHistory": {
     "explainer": "What each change did to this document's facts and observations. Observations are rebuilt, not versioned: when a change removes one, its id here is the only trace left. Rebuilt from the bank's operations, so synchronous retains and changes made with auto-consolidation off are not listed. Expand a row to see the ids; hover an id to find it in other rows.",
@@ -2539,6 +2554,7 @@
       "size": "Size",
       "contentType": "Content type",
       "filename": "File name",
+      "documentId": "Document ID",
       "created": "Created",
       "updated": "Updated",
       "failedTitle": "This document could not be ingested",
@@ -2644,7 +2660,7 @@
       "tagsHelp": "Comma-separated. Search can filter on them.",
       "filenameLabel": "File name",
       "filenamePlaceholder": "Defaults to the document id + .md",
-      "uploadHint": "PDF pages and images are embedded as pictures, audio and video in short windows. A file the server can't take shows its reason here.",
+      "uploadHint": "PDF, images, audio, video, text and Markdown, Word, PowerPoint, Excel, HTML and EPUB. PDF pages and images are embedded as pictures, audio and video in short windows. A file the server can't take shows its reason here.",
       "allTagsLabel": "Tags for all files",
       "applyToAll": "Apply to all",
       "editFile": "Edit tags and id for this file",
@@ -2803,5 +2819,77 @@
     "filesMode": "Files",
     "constellationMode": "Constellation",
     "sourcesLegend": "sources"
+  },
+  "wrapped": {
+    "brand": "Hindsight Wrapped",
+    "bannerTitle": "Your {period} in memory",
+    "dialogLabel": "Hindsight Wrapped",
+    "close": "Close",
+    "previous": "Previous",
+    "next": "Next",
+    "loading": "Rewinding {period}…",
+    "error": "Could not load this period.",
+    "emptyTitle": "Nothing remembered in {period}",
+    "emptyBody": "Come back once your banks have some memories.",
+    "introKicker": "Hindsight Wrapped",
+    "introBody": "Here is what your banks remembered.",
+    "memoriesLead": "Your banks made",
+    "memoriesTitle": "{count, plural, one {memory} other {memories}}",
+    "memoriesBody": "{facts} facts and {observations} observations, from {documents} documents.",
+    "memoriesBodyNoDocuments": "{facts} facts and {observations} observations.",
+    "rhythmTitle": "Your rhythm",
+    "activeDays": "{count, plural, one {active day} other {active days}}",
+    "longestStreak": "day streak",
+    "busiestDay": "Busiest day: {day}, with {count, plural, one {# memory} other {# memories}}.",
+    "namesTitle": "The names on your mind",
+    "personaLead": "When the memories flowed, you were",
+    "persona": {
+      "nightOwl": {
+        "title": "A night owl",
+        "body": "Most memories landed around {hour}:00. The best ideas come after dark."
+      },
+      "earlyBird": {
+        "title": "An early bird",
+        "body": "Most memories landed around {hour}:00, before the world woke up."
+      },
+      "nineToFive": {
+        "title": "A morning mind",
+        "body": "Most memories landed around {hour}:00. Deep work before lunch."
+      },
+      "afternoon": {
+        "title": "An afternoon builder",
+        "body": "Most memories landed around {hour}:00. You hit your stride after lunch."
+      },
+      "evening": {
+        "title": "An evening thinker",
+        "body": "Most memories landed around {hour}:00, as the day winds down."
+      }
+    },
+    "agentLead": "Your top coding agent",
+    "agentBody": "{count, plural, one {# memory} other {# memories}} made together.",
+    "beliefLead": "The thing your memory is most sure of",
+    "beliefBody": "Backed by {count, plural, one {# fact} other {# facts}}.",
+    "firstLead": "Where it all started",
+    "documents": "{count, plural, one {document} other {documents}}",
+    "agentShort": "Top agent",
+    "shareTitle": "Your card, ready to post",
+    "download": "Download",
+    "postOnX": "Post on X",
+    "postOnLinkedIn": "Post on LinkedIn",
+    "shareMore": "More…",
+    "postHintCopied": "Card copied. Press {keys} in your post to add it.",
+    "postHintCopiedTouch": "Card copied. Tap and hold in your post, then Paste.",
+    "postHintDownloaded": "Card downloaded. Attach it to your post.",
+    "postHintBlocked": "Your browser blocked the new tab. Allow pop-ups for this page and try again.",
+    "postText": "My {year} in memory: {count, plural, one {# memory} other {# memories}} with Hindsight.",
+    "pill": "Wrapped {year}",
+    "cardTagline": "My year in memory",
+    "observations": "{count, plural, one {observation} other {observations}}",
+    "peakAt": "Peak at {hour}:00",
+    "busiestOn": "{count, plural, one {memory} other {memories}} on {date}",
+    "introBanks": "{count, plural, one {Across # bank} other {Across # banks}}",
+    "banksLead": "Your memory lived in",
+    "banksTitle": "{count, plural, one {bank} other {banks}}",
+    "memoriesCount": "{count, plural, one {# memory} other {# memories}}"
   }
 }

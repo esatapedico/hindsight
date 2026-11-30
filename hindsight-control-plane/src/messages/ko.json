@@ -485,7 +485,7 @@
     "auditEnabledDescription": "이 뱅크의 retain, recall, reflect 작업을 기록합니다. 이 뱅크에만 서버 기본값을 재정의합니다.",
     "auditServerDefault": "서버 기본값({state})",
     "defaultTimezoneLabel": "기본 시간대",
-    "defaultTimezoneDescription": "UTC 오프셋이 없는 retain 타임스탬프나 본문 속 시각에 쓰는 시간대. Europe/Rome 같은 IANA 이름.",
+    "defaultTimezoneDescription": "UTC 오프셋이 없는 retain 타임스탬프나 본문 속 시각에 쓰는 시간대이며, LLM이 기억의 시각을 읽는 시간대이기도 합니다. Europe/Rome 같은 IANA 이름.",
     "docStorageEnabledLabel": "문서 텍스트 저장",
     "docStorageEnabledDescription": "원본 텍스트(문서 원본 및 청크)를 영구 저장합니다. 비활성화하면 파생된 사실만 유지됩니다. 이 뱅크에 대해서만 서버 기본값을 덮어씁니다.",
     "docStorageServerDefault": "서버 기본값 ({state})",
@@ -665,6 +665,7 @@
     "promptBlock": {
       "instructions": "지침",
       "field": {
+        "default_timezone": "시간대",
         "entities_allow_free_form": "자유 형식 엔티티",
         "entity_labels": "엔티티 레이블",
         "llm_output_language": "언어 규칙",
@@ -1179,7 +1180,11 @@
     "nextRefreshPaused": "새로 고침 실패로 일시 중지됨",
     "nextRefreshRetrying": "재시도 중, 다음 시도 {time}",
     "nextRefreshRunning": "새로 고치는 중",
-    "hidePages": "페이지 숨기기"
+    "hidePages": "페이지 숨기기",
+    "nextRefreshQueued": "대기 중, {time} 시작",
+    "nextRefreshQueuedSoon": "대기 중, 곧 시작",
+    "nextRefreshRetryingSoon": "곧 재시도",
+    "nextRefreshRetryingNow": "지금 재시도 중"
   },
   "cronPreview": {
     "invalid": "잘못된 cron 표현식",
@@ -1494,6 +1499,10 @@
     "actionCreatePage": "페이지 생성",
     "actionUpdatePageNode": "페이지 노드 업데이트",
     "actionDeletePageNode": "페이지 노드 삭제",
+    "actionCreateKnowledgeBank": "지식 뱅크 생성",
+    "actionDeleteKnowledgeBank": "지식 뱅크 삭제",
+    "actionIngestKnowledgeText": "지식 텍스트 수집",
+    "actionDeleteKnowledgeDocument": "지식 문서 삭제",
     "actionFileRetain": "파일 업로드",
     "actionUpdateMemory": "메모리 업데이트",
     "actionUpdateDocument": "문서 업데이트",
@@ -2234,7 +2243,8 @@
       },
       "stats": {
         "fetch": "통계를 가져오지 못했습니다",
-        "memoriesTimeseries": "메모리 시계열을 가져오지 못했습니다"
+        "memoriesTimeseries": "메모리 시계열을 가져오지 못했습니다",
+        "summary": "통계 요약을 가져오지 못했습니다"
       },
       "version": {
         "fetch": "버전을 가져오지 못했습니다"
@@ -2368,6 +2378,7 @@
     "fallbackDocUnreadable": "저장된 문서를 읽을 수 없음",
     "fallbackOpsFailed": "델타 작업 호출 실패",
     "fallbackOpsAllSkipped": "모든 델타 작업이 거부됨",
+    "fallbackGroundingGone": "페이지가 인용한 모든 사실이 사라짐",
     "outcomeWritten": "새 콘텐츠 기록됨",
     "outcomePreserved": "새 사실 없음, 콘텐츠 유지",
     "outcomeFailed": "결과가 비어 새로 고침 실패",
@@ -2393,7 +2404,11 @@
     "paused": "일시 중지",
     "pausedTitle": "마지막 새로 고침이 실패하여 이 모델은 더 이상 자동으로 새로 고쳐지지 않습니다. 새로 고치면 다시 시작됩니다",
     "retrying": "재시도 중",
-    "retryingTitle": "마지막 시도가 실패했고 다음 시도가 대기 중입니다. 이번에도 실패하면 자동 새로 고침이 중지됩니다"
+    "retryingTitle": "마지막 시도가 실패했고 다음 시도가 대기 중입니다. 이번에도 실패하면 자동 새로 고침이 중지됩니다",
+    "queued": "대기 중",
+    "queuedTitle": "새로 고침이 대기 중이며 '다음 새로 고침'에 표시된 시간에 실행됩니다. 실패한 것은 없습니다",
+    "refreshing": "새로 고치는 중",
+    "refreshingTitle": "지금 새로 고침이 실행 중입니다"
   },
   "documentHistory": {
     "explainer": "각 변경이 이 문서의 사실과 관찰에 한 일입니다. 관찰은 버전 관리되지 않고 다시 만들어집니다. 변경으로 삭제된 관찰은 여기의 ID가 유일한 흔적입니다. 뱅크의 작업에서 다시 구성하므로 동기 보존과 자동 통합이 꺼진 상태의 변경은 나오지 않습니다. 행을 펼치면 ID가 보이고, ID에 마우스를 올리면 다른 행에서 찾을 수 있습니다.",
@@ -2539,6 +2554,7 @@
       "size": "크기",
       "contentType": "콘텐츠 유형",
       "filename": "파일 이름",
+      "documentId": "문서 ID",
       "created": "생성일",
       "updated": "수정일",
       "failedTitle": "이 문서를 수집하지 못했습니다",
@@ -2644,7 +2660,7 @@
       "tagsHelp": "쉼표로 구분합니다. 검색에서 이것으로 필터링할 수 있습니다.",
       "filenameLabel": "파일 이름",
       "filenamePlaceholder": "기본값: 문서 ID.md",
-      "uploadHint": "PDF 페이지와 이미지는 그림으로, 오디오와 동영상은 짧은 구간으로 임베딩됩니다. 서버가 받을 수 없는 파일은 여기에 이유가 표시됩니다.",
+      "uploadHint": "PDF, 이미지, 오디오, 동영상, 텍스트와 Markdown, Word, PowerPoint, Excel, HTML, EPUB을 지원합니다. PDF 페이지와 이미지는 그림으로, 오디오와 동영상은 짧은 구간으로 임베딩됩니다. 서버가 받을 수 없는 파일은 여기에 이유가 표시됩니다.",
       "allTagsLabel": "모든 파일의 태그",
       "applyToAll": "모두에 적용",
       "editFile": "이 파일의 태그와 ID 편집",
@@ -2803,5 +2819,77 @@
     "filesMode": "파일",
     "constellationMode": "별자리",
     "sourcesLegend": "출처"
+  },
+  "wrapped": {
+    "brand": "Hindsight Wrapped",
+    "bannerTitle": "기억으로 보는 {period}",
+    "dialogLabel": "Hindsight Wrapped",
+    "close": "닫기",
+    "previous": "이전",
+    "next": "다음",
+    "loading": "{period} 되감는 중…",
+    "error": "이 기간을 불러오지 못했어요.",
+    "emptyTitle": "{period}에는 기억이 없어요",
+    "emptyBody": "뱅크에 기억이 쌓이면 다시 오세요.",
+    "introKicker": "Hindsight Wrapped",
+    "introBody": "당신의 뱅크가 기억한 것들.",
+    "memoriesLead": "당신의 뱅크가 만든",
+    "memoriesTitle": "개의 기억",
+    "memoriesBody": "문서 {documents}개에서 사실 {facts}개와 관찰 {observations}개.",
+    "memoriesBodyNoDocuments": "사실 {facts}개와 관찰 {observations}개.",
+    "rhythmTitle": "당신의 리듬",
+    "activeDays": "활동한 날",
+    "longestStreak": "일 연속",
+    "busiestDay": "가장 바빴던 날: {day}, 기억 {count, number}개.",
+    "namesTitle": "자주 떠올린 이름들",
+    "personaLead": "기억이 쏟아질 때, 당신은",
+    "persona": {
+      "nightOwl": {
+        "title": "올빼미형",
+        "body": "대부분의 기억이 {hour}:00쯤 생겼어요. 좋은 아이디어는 밤에 와요."
+      },
+      "earlyBird": {
+        "title": "아침형",
+        "body": "대부분의 기억이 {hour}:00쯤, 세상이 깨어나기 전에 생겼어요."
+      },
+      "nineToFive": {
+        "title": "오전 집중형",
+        "body": "대부분의 기억이 {hour}:00쯤 생겼어요. 점심 전에 몰입."
+      },
+      "afternoon": {
+        "title": "오후의 빌더",
+        "body": "대부분의 기억이 {hour}:00쯤 생겼어요. 점심 후에 속도가 붙어요."
+      },
+      "evening": {
+        "title": "저녁의 사색가",
+        "body": "대부분의 기억이 {hour}:00쯤, 하루가 저물 때 생겼어요."
+      }
+    },
+    "agentLead": "최고의 코딩 에이전트",
+    "agentBody": "함께 만든 기억 {count}개.",
+    "beliefLead": "당신의 기억이 가장 확신하는 것",
+    "beliefBody": "사실 {count}개가 뒷받침해요.",
+    "firstLead": "모든 것의 시작",
+    "documents": "문서",
+    "agentShort": "최고 에이전트",
+    "shareTitle": "게시할 카드가 준비됐어요",
+    "download": "다운로드",
+    "postOnX": "X에 게시",
+    "postOnLinkedIn": "LinkedIn에 게시",
+    "shareMore": "더보기…",
+    "postHintCopied": "카드를 복사했어요. 게시물에서 {keys}를 눌러 추가하세요.",
+    "postHintCopiedTouch": "카드를 복사했어요. 게시물을 길게 누른 뒤 붙여넣기를 선택하세요.",
+    "postHintDownloaded": "카드를 내려받았어요. 게시물에 첨부하세요.",
+    "postHintBlocked": "브라우저가 새 탭을 차단했어요. 이 페이지의 팝업을 허용한 뒤 다시 시도하세요.",
+    "postText": "Hindsight로 돌아본 나의 {year}년: 기억 {count, number}개",
+    "pill": "Wrapped {year}",
+    "cardTagline": "기억으로 본 나의 한 해",
+    "observations": "관찰",
+    "peakAt": "{hour}:00에 최고",
+    "busiestOn": "개의 기억 ({date})",
+    "introBanks": "{count}개의 뱅크에서",
+    "banksLead": "당신의 기억이 머문 곳",
+    "banksTitle": "개의 뱅크",
+    "memoriesCount": "기억 {count}개"
   }
 }

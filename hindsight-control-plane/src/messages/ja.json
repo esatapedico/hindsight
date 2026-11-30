@@ -485,7 +485,7 @@
     "auditEnabledDescription": "このバンクの retain、recall、reflect の各操作を記録します。このバンクに限りサーバーの既定値を上書きします。",
     "auditServerDefault": "サーバー既定値（{state}）",
     "defaultTimezoneLabel": "デフォルトのタイムゾーン",
-    "defaultTimezoneDescription": "UTCオフセットのないretainのタイムスタンプや本文中の時刻に使うタイムゾーン。Europe/RomeなどのIANA名。",
+    "defaultTimezoneDescription": "UTCオフセットのないretainのタイムスタンプや本文中の時刻に使うタイムゾーン。LLMが記憶の時刻を読むタイムゾーンでもあります。Europe/RomeなどのIANA名。",
     "docStorageEnabledLabel": "ドキュメント本文を保存",
     "docStorageEnabledDescription": "生の元テキスト（ドキュメント原本とチャンク）を保持します。無効にすると、派生したファクトのみが保持されます。このバンクのみサーバーのデフォルトを上書きします。",
     "docStorageServerDefault": "サーバーのデフォルト（{state}）",
@@ -665,6 +665,7 @@
     "promptBlock": {
       "instructions": "指示",
       "field": {
+        "default_timezone": "タイムゾーン",
         "entities_allow_free_form": "自由形式のエンティティ",
         "entity_labels": "エンティティラベル",
         "llm_output_language": "言語ルール",
@@ -1179,7 +1180,11 @@
     "nextRefreshPaused": "更新失敗により一時停止中",
     "nextRefreshRetrying": "再試行中、次は{time}",
     "nextRefreshRunning": "更新中",
-    "hidePages": "ページを非表示"
+    "hidePages": "ページを非表示",
+    "nextRefreshQueued": "待機中、{time}に開始",
+    "nextRefreshQueuedSoon": "待機中、まもなく開始",
+    "nextRefreshRetryingSoon": "まもなく再試行",
+    "nextRefreshRetryingNow": "再試行中"
   },
   "cronPreview": {
     "invalid": "無効な cron 式",
@@ -1494,6 +1499,10 @@
     "actionCreatePage": "ページを作成",
     "actionUpdatePageNode": "ページノードを更新",
     "actionDeletePageNode": "ページノードを削除",
+    "actionCreateKnowledgeBank": "ナレッジバンクを作成",
+    "actionDeleteKnowledgeBank": "ナレッジバンクを削除",
+    "actionIngestKnowledgeText": "ナレッジテキストを取り込む",
+    "actionDeleteKnowledgeDocument": "ナレッジドキュメントを削除",
     "actionFileRetain": "ファイルをアップロード",
     "actionUpdateMemory": "メモリを更新",
     "actionUpdateDocument": "ドキュメントを更新",
@@ -2234,7 +2243,8 @@
       },
       "stats": {
         "fetch": "統計の取得に失敗しました",
-        "memoriesTimeseries": "メモリ時系列の取得に失敗しました"
+        "memoriesTimeseries": "メモリ時系列の取得に失敗しました",
+        "summary": "統計の概要を取得できませんでした"
       },
       "version": {
         "fetch": "バージョンの取得に失敗しました"
@@ -2368,6 +2378,7 @@
     "fallbackDocUnreadable": "保存された文書を読み取れませんでした",
     "fallbackOpsFailed": "デルタ操作の呼び出しに失敗しました",
     "fallbackOpsAllSkipped": "すべてのデルタ操作が拒否されました",
+    "fallbackGroundingGone": "ページが引用していた事実はすべて削除されました",
     "outcomeWritten": "新しいコンテンツを書き込み",
     "outcomePreserved": "新しい事実なし、コンテンツを維持",
     "outcomeFailed": "結果が空のため更新は失敗します",
@@ -2393,7 +2404,11 @@
     "paused": "一時停止",
     "pausedTitle": "前回の更新が失敗したため、このモデルは自動更新されません。更新すると再開します",
     "retrying": "再試行中",
-    "retryingTitle": "前回の試行は失敗し、次の試行が待機中です。これも失敗した場合にのみ自動更新が停止します"
+    "retryingTitle": "前回の試行は失敗し、次の試行が待機中です。これも失敗した場合にのみ自動更新が停止します",
+    "queued": "待機中",
+    "queuedTitle": "更新は待機中で、「次回の更新」に表示された時刻に実行されます。失敗はしていません",
+    "refreshing": "更新中",
+    "refreshingTitle": "現在更新を実行中です"
   },
   "documentHistory": {
     "explainer": "各変更がこのドキュメントのファクトと観察に与えた影響です。観察はバージョン管理されず再構築されます。変更で削除された観察は、ここにあるIDだけが痕跡です。バンクのオペレーションから再構築するため、同期の保持や自動統合オフ時の変更は表示されません。行を展開するとIDが表示され、IDにカーソルを合わせると他の行で探せます。",
@@ -2539,6 +2554,7 @@
       "size": "サイズ",
       "contentType": "コンテンツタイプ",
       "filename": "ファイル名",
+      "documentId": "ドキュメント ID",
       "created": "作成日",
       "updated": "更新日",
       "failedTitle": "このドキュメントを取り込めませんでした",
@@ -2644,7 +2660,7 @@
       "tagsHelp": "カンマ区切り。検索で絞り込みに使えます。",
       "filenameLabel": "ファイル名",
       "filenamePlaceholder": "既定値: ドキュメントID.md",
-      "uploadHint": "PDF のページと画像は画像として、音声と動画は短い区間ごとに埋め込まれます。サーバーが受け付けないファイルは、ここに理由が表示されます。",
+      "uploadHint": "PDF、画像、音声、動画、テキストと Markdown、Word、PowerPoint、Excel、HTML、EPUB に対応。PDF のページと画像は画像として、音声と動画は短い区間ごとに埋め込まれます。サーバーが受け付けないファイルは、ここに理由が表示されます。",
       "allTagsLabel": "すべてのファイルのタグ",
       "applyToAll": "すべてに適用",
       "editFile": "このファイルのタグと ID を編集",
@@ -2803,5 +2819,77 @@
     "filesMode": "ファイル",
     "constellationMode": "コンステレーション",
     "sourcesLegend": "ソース"
+  },
+  "wrapped": {
+    "brand": "Hindsight Wrapped",
+    "bannerTitle": "記憶でふり返る {period}",
+    "dialogLabel": "Hindsight Wrapped",
+    "close": "閉じる",
+    "previous": "前へ",
+    "next": "次へ",
+    "loading": "{period} を巻き戻し中…",
+    "error": "この期間を読み込めませんでした。",
+    "emptyTitle": "{period} の記憶はありません",
+    "emptyBody": "バンクに記憶がたまったら、また来てください。",
+    "introKicker": "Hindsight Wrapped",
+    "introBody": "あなたのバンクが覚えていたこと。",
+    "memoriesLead": "あなたのバンクが作った",
+    "memoriesTitle": "件の記憶",
+    "memoriesBody": "{documents} 件のドキュメントから、{facts} 件の事実と {observations} 件の観察。",
+    "memoriesBodyNoDocuments": "{facts} 件の事実と {observations} 件の観察。",
+    "rhythmTitle": "あなたのリズム",
+    "activeDays": "アクティブな日",
+    "longestStreak": "日連続",
+    "busiestDay": "いちばん忙しかった日：{day}（{count, number} 件の記憶）",
+    "namesTitle": "よく出てきた名前",
+    "personaLead": "記憶があふれていたとき、あなたは",
+    "persona": {
+      "nightOwl": {
+        "title": "夜型",
+        "body": "記憶の多くは {hour}:00 ごろに。いいアイデアは夜にやってくる。"
+      },
+      "earlyBird": {
+        "title": "朝型",
+        "body": "記憶の多くは {hour}:00 ごろ、世界が目覚める前に。"
+      },
+      "nineToFive": {
+        "title": "午前集中型",
+        "body": "記憶の多くは {hour}:00 ごろ。昼前にじっくり集中。"
+      },
+      "afternoon": {
+        "title": "午後の職人",
+        "body": "記憶の多くは {hour}:00 ごろ。昼食後に本領発揮。"
+      },
+      "evening": {
+        "title": "夕方の思索家",
+        "body": "記憶の多くは {hour}:00 ごろ、一日が落ち着くころに。"
+      }
+    },
+    "agentLead": "いちばんのコーディングエージェント",
+    "agentBody": "一緒に作った記憶は{count}件。",
+    "beliefLead": "あなたの記憶が最も確信していること",
+    "beliefBody": "{count} 件の事実に裏付けられています。",
+    "firstLead": "すべての始まり",
+    "documents": "ドキュメント",
+    "agentShort": "トップエージェント",
+    "shareTitle": "投稿用カードの完成",
+    "download": "ダウンロード",
+    "postOnX": "Xに投稿",
+    "postOnLinkedIn": "LinkedInに投稿",
+    "shareMore": "その他…",
+    "postHintCopied": "カードをコピーしました。投稿で {keys} を押して追加してください。",
+    "postHintCopiedTouch": "カードをコピーしました。投稿を長押しして「ペースト」を選んでください。",
+    "postHintDownloaded": "カードをダウンロードしました。投稿に添付してください。",
+    "postHintBlocked": "ブラウザが新しいタブをブロックしました。このページのポップアップを許可して、もう一度お試しください。",
+    "postText": "Hindsightで振り返る私の{year}年：{count, number} 件の記憶",
+    "pill": "Wrapped {year}",
+    "cardTagline": "記憶でふり返る一年",
+    "observations": "観察",
+    "peakAt": "ピーク {hour}:00",
+    "busiestOn": "件の記憶（{date}）",
+    "introBanks": "{count}個のバンクから",
+    "banksLead": "あなたの記憶があった場所",
+    "banksTitle": "個のバンク",
+    "memoriesCount": "{count}件の記憶"
   }
 }
