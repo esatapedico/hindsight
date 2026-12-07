@@ -35,14 +35,17 @@ import that writes one), so they are the seams, not leaks.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast
+
+from pydantic import BaseModel, Field
 
 from ...config import DEFAULT_RECENCY_ALPHA
 from ...extensions.base import Extension
@@ -445,6 +448,37 @@ class ScanPage:
     next_page_token: str = ""
 
 
+class DocumentCursor(BaseModel):
+    """Where a document-list walk resumes: the ``cursor`` a page hands back as ``next_cursor``.
+
+    Opaque to clients, and stateless: everything the next page needs rides inside it, so any API
+    instance can serve it. ``total`` is the first page's count, carried along so later pages do not
+    re-count the whole bank on every request — a walk of N documents used to count N rows once per
+    page (#7184). Like a scan cursor it is a position, not a snapshot: documents written mid-walk
+    can shift later pages, and ``total`` stays as of the first page.
+
+    ``after`` is the last row's sort key, for a store that seeks past it (Postgres). A store that
+    can only page by position resumes at ``served``, the rows handed out so far — which also keeps
+    a ``q`` search inside its match cap.
+    """
+
+    served: int = Field(ge=0)
+    total: int = Field(ge=0)
+    total_is_estimate: bool = False
+    after: list[str] | None = None
+
+    def encode(self) -> str:
+        return base64.urlsafe_b64encode(self.model_dump_json(exclude_none=True).encode()).decode()
+
+    @classmethod
+    def decode(cls, token: str) -> "DocumentCursor":
+        """Parse a client-supplied cursor; anything that is not one we issued is a ``ValueError``."""
+        try:
+            return cls.model_validate_json(base64.urlsafe_b64decode(token.encode()))
+        except ValueError as e:  # binascii.Error and pydantic's ValidationError are both ValueErrors
+            raise ValueError("Invalid cursor: pass back the next_cursor of the previous page") from e
+
+
 @dataclass
 class BankWriteTime:
     """When one bank was last written, as the store records it."""
@@ -495,6 +529,12 @@ class RetainDocumentPart:
     content_hash: str
     chunk_offset: int
     #: Empty on a facts-only part. A part never carries a PARTIAL chunk list for its offset.
+    #:
+    #: A document that has NO chunks at all (an imported document whose archive carries facts but
+    #: no chunk rows) is sent as a part at offset 0 with neither chunk texts nor facts, alongside the
+    #: parts carrying its facts. That empty part is how a store tells "this document has no chunks"
+    #: from "this document's chunks never arrived": it writes the facts of the first without a chunk
+    #: (as Postgres stores them, with no `chunk_id`), and may refuse facts in the second case.
     chunk_texts: list[str] = field(default_factory=list)
     facts: list["FactRecord"] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
@@ -2211,6 +2251,20 @@ class MemoriesExtension(Extension, ABC):
         ``updated_at`` alone (see :data:`META_UPDATED_AT`).
         """
 
+    async def record_consolidation_outage(
+        self, *, conn, fq_table, bank_id: str, unit_id: str, now: datetime, min_interval: timedelta
+    ) -> int:
+        """Count a consolidation run a provider outage stopped on ``unit_id``; return the total.
+
+        Counted at most once per ``min_interval`` (a run inside it returns the count unchanged),
+        and reset when the memory consolidates or is requeued. Consolidation marks the memory
+        failed once this reaches ``consolidation_max_outage_retries``, so one memory the provider
+        always errors on cannot hold its bank's consolidation back forever. Bookkeeping:
+        ``updated_at`` stays put. A store that does not track it returns 1: with the bound above
+        1 its memories never give up on an outage.
+        """
+        return 1
+
     @abstractmethod
     async def entity_memory_counts(
         self,
@@ -3422,12 +3476,17 @@ class MemoriesExtension(Extension, ABC):
         end_date: datetime | None,
         limit: int,
         offset: int,
+        cursor: DocumentCursor | None = None,
     ) -> dict:
-        """A page of the bank's documents — ``{items, total, limit, offset, total_is_estimate}``.
+        """A page of the bank's documents — ``{items, total, limit, offset, total_is_estimate, next_cursor}``.
 
-        Default: :meth:`list_documents` on the store's own registry. Postgres pages the
-        `documents` table on a connection it acquires from ``backend``."""
-        return await self.list_documents(
+        ``cursor`` resumes a walk: the page starts where the previous one ended and carries its
+        ``total`` rather than counting again. ``next_cursor`` is set when the page came back full.
+
+        Default: :meth:`list_documents` on the store's own registry, which pages by position, so the
+        cursor resumes at its ``served`` count. Postgres pages the `documents` table on a connection
+        it acquires from ``backend`` and seeks past the cursor's last row instead."""
+        page = await self.list_documents(
             bank_id=bank_id,
             search_query=search_query,
             **_tag_filter_kwargs(tags, tags_match, tag_groups),
@@ -3435,8 +3494,21 @@ class MemoriesExtension(Extension, ABC):
             start_date=start_date,
             end_date=end_date,
             limit=limit,
-            offset=offset,
+            offset=cursor.served if cursor else offset,
         )
+        if cursor:
+            page["total"] = cursor.total
+            page["total_is_estimate"] = cursor.total_is_estimate
+        served = (cursor.served if cursor else offset) + len(page["items"])
+        full = limit > 0 and len(page["items"]) == limit
+        page["next_cursor"] = (
+            DocumentCursor(
+                served=served, total=page["total"], total_is_estimate=page.get("total_is_estimate", False)
+            ).encode()
+            if full
+            else None
+        )
+        return page
 
     async def get_chunk_row(self, *, conn, fq_table, bank_id: str | None, chunk_id: str) -> Mapping[str, Any] | None:
         """One chunk by id, or ``None``: ``chunk_id, document_id, bank_id, chunk_index, chunk_text,
