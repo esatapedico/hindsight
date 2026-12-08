@@ -41,11 +41,30 @@ fi
 : "${allowed:?allowed= is required in $CONF}"
 : "${prefixes:?prefixes= is required in $CONF}"
 
+# Any name this repo mentions in its own Makefile/scripts is treated as a preset: those are
+# the per-target stacks (dev, e2e, prod, local, backend-local ...) that carry data. Only names
+# the repo never mentions anywhere can be a snowflake.
+CORPUS="$(mktemp)"
+trap 'rm -f "$CORPUS"' EXIT
+find "$ROOT" -maxdepth 3 \( -name Makefile -o -name '*.mk' -o -name '*.sh' -o -name '.env*' \) \
+     -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/scripts/compose-snowflakes.sh' \
+     -exec cat {} + > "$CORPUS" 2>/dev/null || true
+
 is_allowed() {
   local name="$1" a
   for a in $allowed; do
     [ "$name" = "$a" ] && return 0
     case "$name" in "$a"_*) return 0 ;; esac
+  done
+  # Volume names are <project>_<volume>; test the name and every prefix cut at "_"
+  # so a project mentioned by the repo shields all of its volumes.
+  local probe="$name"
+  while [ -n "$probe" ]; do
+    grep -qF -- "$probe" "$CORPUS" 2>/dev/null && return 0
+    case "$probe" in
+      *_*) probe="${probe%_*}" ;;
+      *) break ;;
+    esac
   done
   return 1
 }
