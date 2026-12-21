@@ -249,9 +249,20 @@ def test_recall_min_scores_is_enforced_on_each_result_the_server_returns(provide
     instance.shutdown()
 
 
-def test_a_memory_tool_gives_up_on_a_hung_server_after_the_tool_cap(provider, monkeypatch):
-    # The reply waits on a tool call: a server that never answers must not cost the full timeout (#6939).
-    monkeypatch.setattr(plugin, "_TOOL_TIMEOUT", 0.2)
+def test_recall_and_page_tool_timeouts_honor_a_configured_timeout_above_30_seconds(provider):
+    """The old hard 30s cap is gone: a configured timeout above it is what the tools wait for."""
+    default, _ = provider()
+    assert plugin._DEFAULT_TIMEOUT == 120
+    assert default._tool_timeout() == 120.0
+
+    configured, _ = provider({"timeout": 90})
+    assert configured._tool_timeout() == 90.0
+
+    default.shutdown()
+    configured.shutdown()
+
+
+def test_a_hung_recall_times_out_at_the_configured_timeout_and_cancels(provider):
     cancelled = threading.Event()
 
     class HungClient(FakeClient):
@@ -262,17 +273,15 @@ def test_a_memory_tool_gives_up_on_a_hung_server_after_the_tool_cap(provider, mo
                 cancelled.set()  # the request is dropped, not left holding a connection
                 raise
 
-        async def areflect(self, **kwargs):
-            await asyncio.sleep(0.5)  # slower than the tool cap: reflect keeps the full timeout
-            return FakeReflectResponse("synthesized")
-
-    instance, _ = provider(client=HungClient())
+    # A one-second configured timeout keeps the test fast while proving the call waits for it.
+    instance, _ = provider({"timeout": 1}, client=HungClient())
     started = time.monotonic()
     result = instance.handle_tool_call("hindsight_recall", {"query": "q"})
-    assert time.monotonic() - started < 5
+    elapsed = time.monotonic() - started
+    assert elapsed >= 0.9
+    assert elapsed < 5
     assert "Failed to search memory: TimeoutError" in result
     assert cancelled.wait(5)
-    assert json.loads(instance.handle_tool_call("hindsight_reflect", {"query": "q"}))["result"] == "synthesized"
     instance.shutdown()
 
 

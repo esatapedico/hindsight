@@ -220,7 +220,7 @@ Some keys also accept an older name: `apiKey` for `api_key`, `budget` for `recal
 | `mode` | `cloud` | `cloud`, `local_embedded`, or `local_external` |
 | `api_url` | `https://api.hindsight.ai` (cloud), `http://localhost:8888` (local_external) | API URL. Falls back to `HINDSIGHT_API_URL` when unset. |
 | `api_key` | — | Hindsight API key. Required for cloud, optional for local_external. Falls back to `HINDSIGHT_API_KEY` when unset; the setup wizard stores it there. |
-| `timeout` | `120` | Seconds to wait for each Hindsight API request. Falls back to `HINDSIGHT_TIMEOUT` when unset. The reply waits on a memory tool call, so `hindsight_recall` and the page tools give up after 30 seconds at most; `hindsight_reflect`, which can legitimately run for a minute on a big bank, keeps the full `timeout`. |
+| `timeout` | `120` | Seconds to wait for each Hindsight API request, including `hindsight_recall`, `hindsight_reflect` and the page tool calls. Falls back to `HINDSIGHT_TIMEOUT` when unset. |
 
 ### Memory Bank
 

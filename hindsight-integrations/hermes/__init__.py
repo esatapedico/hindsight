@@ -106,9 +106,6 @@ _EXTRA_BANK_TIMEOUT_SHARE = 0.8
 # How long an extra bank is skipped after it fails, for recall and writes alike, so an
 # unreachable bank costs one timeout per cooldown instead of one on every turn.
 _EXTRA_BANK_COOLDOWN = 300.0
-# Cap on a recall or page tool call, which the reply waits on: a hung server costs seconds, not
-# the full `timeout` (#6939). Reflect keeps `timeout`: one legitimately runs ~1 min on a big bank.
-_TOOL_TIMEOUT = 30.0
 _RETAIN_CONTEXT_DEFAULT = "conversation between Hermes Agent and the User"
 # Added after every retain context, a custom one included. Without it, a reply that repeats a
 # fetched article or video in its author's first person ("I tested...") is stored as the
@@ -1575,7 +1572,8 @@ class HindsightMemoryProvider(MemoryProvider):
         return _run_sync(coro, timeout=timeout or self._timeout)
 
     def _tool_timeout(self) -> float:
-        return min(float(self._timeout or _DEFAULT_TIMEOUT), _TOOL_TIMEOUT)
+        """The configured request timeout for recall and page tool calls (no hidden cap)."""
+        return float(self._timeout or _DEFAULT_TIMEOUT)
 
     def _run_hindsight_operation(self, operation, *, repeatable: bool = True, timeout: float | None = None):
         """Run an async client operation, recreating the client and retrying once when its
