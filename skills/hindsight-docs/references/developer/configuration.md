@@ -2772,6 +2772,7 @@ A file over a limit fails with the limit's name in its error, and its stored cop
 | `HINDSIGHT_API_KB_INGEST_MEMORY_BUDGET_MB` | Memory one ingest batch may hold before it commits what it has. `0` turns it off. | `128` |
 | `HINDSIGHT_API_KB_INGEST_STRATEGIES` | Named ingest strategies, as JSON: `{name: {file_type: {"extension": "module:Class", "settings": {...}}}}`, the extension that pre-processes each file type. | - |
 | `HINDSIGHT_API_KB_INGEST_DEFAULT_STRATEGY` | The strategy an ingest uses unless its item names another. | - |
+| `HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS` | A regular expression; a tag it matches whole is left out of the embedding input of an image, audio or video passage, which otherwise carries the document's tags next to the media. The tag is still stored and filters as any other. For tags an integration adds for its own bookkeeping, such as ids or versions. | - |
 | `HINDSIGHT_API_KB_STORE_EXTENSION` | Where documents and passages live: `module.path:ClassName` of a `KnowledgeStore`. Unset uses PostgreSQL. | - |
 
 ### MCP Server
@@ -2866,7 +2867,7 @@ A new session's flags, when its first append does not set them. **Hierarchical**
 | `HINDSIGHT_API_SESSION_THOUGHTS` | Follow the session live and send thoughts back when memory records a decision the work goes against. Works without `document`. | `false` |
 | `HINDSIGHT_API_SESSION_DROP_SAVED_TURNS` | Delete a session's turns once they are saved into its document, for clients that only want the memories. | `false` |
 | `HINDSIGHT_API_SESSION_INDEX_TOOL_OUTPUT` | Make tool outputs searchable. Off, they are still stored and read back, only not searched. | `true` |
-| `HINDSIGHT_API_SESSION_RETENTION_DAYS` | How many days sessions' turns and moments (checks and thoughts) are kept, removed by the maintenance sweep like the LLM request log. A turn not saved into the session's document yet is never removed. The session itself and its counts stay. `0` keeps them forever. | `7` |
+| `HINDSIGHT_API_SESSION_RETENTION_DAYS` | How many days sessions' turns and moments (checks and thoughts) are kept, removed by the maintenance sweep like the LLM request log. A turn not saved into the session's document yet is never removed. The session itself and its counts stay. `0` keeps them forever. **Hierarchical**: a bank can set its own (`session_retention_days`), longer or shorter, and it applies even when the server keeps sessions forever. | `7` |
 
 ### Distributed Workers
 

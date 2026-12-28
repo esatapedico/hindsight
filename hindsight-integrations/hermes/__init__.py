@@ -26,6 +26,7 @@ import threading
 import time
 import urllib.error
 import uuid
+import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,7 @@ import agent.secret_scope as _secret_scope
 from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_thread
 from agent.secret_scope import UnscopedSecretError, get_secret
 from hermes_cli.config import cfg_get
+from hermes_cli.urllib_security import open_credentialed_url
 from hermes_constants import get_hermes_home
 from hermes_time import now as _hermes_now
 from pydantic import BaseModel, ValidationError, field_validator
@@ -255,7 +257,12 @@ def _clean_tool_call(call: Any) -> Any:
     return {**call, "function": {**call["function"], "arguments": json.dumps({"url": urls} if urls else {})}}
 
 
-def _clean_messages(messages: List[Any], bot_label: str | None = None) -> List[Any]:
+# What a tool result says instead of its output unless retain_tool_outputs is on. The row stays, so
+# every tool call still has its result, as the chat format requires.
+_TOOL_OUTPUT_LEFT_OUT = "(tool output not sent: retain_tool_outputs is off)"
+
+
+def _clean_messages(messages: List[Any], bot_label: str | None = None, *, tool_outputs: bool = False) -> List[Any]:
     """The conversation as anything this plugin sends of it: the per-turn retain, the live session
     and the pre-compress checkpoint all go through here, so a turn is cleaned the same way on every
     path. Copies; Hermes' own dicts never change.
@@ -263,6 +270,8 @@ def _clean_messages(messages: List[Any], bot_label: str | None = None) -> List[A
     - a user row Hermes injected itself (a notice, see ``_NOTICE_DISPLAY_KINDS``) is dropped;
     - the recalled-memory block and attached-reference bodies go from every string (#7265, #7249);
     - a tool call keeps only the web addresses of its arguments (#7249);
+    - a tool result's output (command output, file contents) is replaced by a note, unless
+      *tool_outputs* (``retain_tool_outputs``): the user decides whether it leaves the machine;
     - a user row another agent wrote (*bot_label*) starts with its name, the label the per-turn
       retain also gives it, so extraction doesn't read a bot's words as the User's (#5374).
 
@@ -278,6 +287,8 @@ def _clean_messages(messages: List[Any], bot_label: str | None = None) -> List[A
         row = _strip_injected_from(message)
         if row.get("tool_calls"):
             row["tool_calls"] = [_clean_tool_call(c) for c in row["tool_calls"]]
+        if row.get("role") == "tool" and not tool_outputs:
+            row["content"] = _TOOL_OUTPUT_LEFT_OUT
         if row.get("role") == "user" and bot_label and isinstance(row.get("content"), str):
             row["content"] = f"{bot_label}: {row['content']}"
         out.append(row)
@@ -292,11 +303,11 @@ class _CleanTurn:
     skipped: str | None  # why nothing of the turn is saved; None when it is
 
 
-def _clean_turn(turn: List[Dict[str, Any]], bot_label: str | None) -> _CleanTurn:
+def _clean_turn(turn: List[Dict[str, Any]], bot_label: str | None, *, tool_outputs: bool = False) -> _CleanTurn:
     """*turn* (this turn's rows, from its user message on) cleaned by ``_clean_messages``. Nothing
     is saved of a turn whose user text was only context Hermes injected, or of a notice nobody
     answered; a notice's reply is saved without the notice (#7594)."""
-    messages = _clean_messages(turn, bot_label)
+    messages = _clean_messages(turn, bot_label, tool_outputs=tool_outputs)
     users = [m for m in messages if m.get("role") == "user"]
     if any(m.get("role") == "user" for m in turn) and not users:
         said = any(m.get("role") == "assistant" and _content_text(m.get("content")).strip() for m in messages)
@@ -466,7 +477,8 @@ def _fetch_hindsight_api_version(api_url: str, api_key: str | None = None, timeo
     for path in ("/v1/version", "/version", "/api/version"):
         url = api_url.rstrip("/") + path
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:  # noqa: S310
+            # Hermes' opener: a redirect to another host does not get the Authorization header (the API key).
+            with open_credentialed_url(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
                 data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))  # capped (#5598)
         except urllib.error.HTTPError as exc:
             unanswered = unanswered or exc.code >= 500  # a 4xx is an answer: this path is not served
@@ -863,6 +875,7 @@ def _load_config() -> dict:
         "recall_sync": _scoped_flag("HINDSIGHT_RECALL_SYNC", False),
         "sessions_api": _scoped_flag("HINDSIGHT_SESSIONS_API", True),
         "thoughts": _scoped_flag("HINDSIGHT_THOUGHTS", False),
+        "retain_tool_outputs": _scoped_flag("HINDSIGHT_RETAIN_TOOL_OUTPUTS", False),
         "banks": {
             "hermes": {
                 "bankId": get_secret("HINDSIGHT_BANK_ID", "") or "hermes",
@@ -999,6 +1012,8 @@ class HindsightMemoryProvider(MemoryProvider):
         return []
 
     def __init__(self):
+        with _live_providers_lock:
+            _live_providers.add(self)
         self._config = self._api_key = self._client = None
         self._embedded_url = None
         self._client_lock = threading.Lock()
@@ -1039,9 +1054,13 @@ class HindsightMemoryProvider(MemoryProvider):
         self._tags: list[str] | None = None
         self._observation_scopes: Any = None
         # Live session mode (see _apply_retain_policy); set here so a disabled provider reads it too.
-        self._sessions_api, self._thoughts = False, False
+        self._sessions_api, self._thoughts, self._retain_tool_outputs = False, False, False
         self._session_link: SessionLink | None = None
         self._session_turn = 0
+        # In every message id: the server keeps the first message with an id, and a resumed chat or a
+        # rebuilt agent counts turns from 1 again, so without it the new turns reuse the old ids and
+        # are dropped.
+        self._session_run = uuid.uuid4().hex[:8]
         self._turn_started = False
         self._sent_calls: set[str] = set()  # tool calls this turn already sent live
         self._retain_source = _DEFAULT_RETAIN_SOURCE
@@ -1347,6 +1366,11 @@ class HindsightMemoryProvider(MemoryProvider):
                 "key": "sessions_api",
                 "description": "Send the conversation through Hindsight's sessions API: Hindsight saves the turns itself, batched, instead of one retain per turn (a server without sessions: retained per turn)",
                 "default": True,
+            },
+            {
+                "key": "retain_tool_outputs",
+                "description": "Send tool output (command output, file contents) to Hindsight with the conversation. Off: a tool call is sent with its name and the web addresses in its arguments only",
+                "default": False,
             },
             {
                 "key": "thoughts",
@@ -2387,6 +2411,9 @@ class HindsightMemoryProvider(MemoryProvider):
         # The session's checks and thoughts: off, the session only saves the turns, and the prompt and
         # tool calls are no longer sent mid-turn (only a check reads them before the turn ends).
         self._thoughts = bool(cfg.get("thoughts", False))
+        # Tool output (command output, file contents) goes to the server only when the user turns this
+        # on. The sessions API sends whole turns, and before it no tool output ever left the machine.
+        self._retain_tool_outputs = bool(cfg.get("retain_tool_outputs", False))
 
     def _apply_recall_settings(self, cfg: dict) -> None:
         """Recall knobs are pure config too (``{}`` yields the defaults)."""
@@ -2842,7 +2869,8 @@ class HindsightMemoryProvider(MemoryProvider):
                 observation_scopes=self._observation_scopes or None,
             )
             self._session_link = SessionLink(
-                api_url=self._api_url,
+                # The embedded daemon's own port, not the configured default (#7748).
+                api_url=self._endpoint(),
                 api_key=self._api_key or "",
                 bank_id=self._bank_id,
                 session_id=self._session_id,
@@ -2860,11 +2888,15 @@ class HindsightMemoryProvider(MemoryProvider):
         self._session_turn += 1
         self._turn_started = True
         # Cleaned like the turn's end sends it: the server keeps the first copy of an id.
-        prompt = _clean_messages([{"id": f"t{self._session_turn}:0", "role": "user", "content": message}])
+        prompt = _clean_messages([{"id": f"t{self._turn_label()}:0", "role": "user", "content": message}])
         try:
             link.append(_stamped(prompt))
         except Exception as exc:
             logger.warning("Hindsight session: prompt not sent: %s", exc)
+
+    def _turn_label(self) -> str:
+        """The current turn in message ids: this provider's run, then its turn number."""
+        return f"{self._session_run}.{self._session_turn}"
 
     def _session_thoughts(self) -> str:
         link = self._session() if self._thoughts else None
@@ -2887,7 +2919,11 @@ class HindsightMemoryProvider(MemoryProvider):
         self._turn_started = False
         # Ids first, then the shared cleanup (as the per-turn retain does): a dropped row must not
         # shift the ids of the rows after it.
-        turn = _clean_turn(turn_messages(transcript, self._session_turn, self._sent_calls), bot_label)
+        turn = _clean_turn(
+            turn_messages(transcript, self._turn_label(), self._sent_calls),
+            bot_label,
+            tool_outputs=self._retain_tool_outputs,
+        )
         self._sent_calls = set()
         if turn.skipped:
             logger.debug("sync_turn: nothing of the turn sent to the session (%s)", turn.skipped)
@@ -2911,9 +2947,10 @@ class HindsightMemoryProvider(MemoryProvider):
     def on_tool_result(
         self, tool_name: str = "", args: Any = None, result: Any = None, tool_call_id: str = "", **_: Any
     ) -> str | None:
-        """Hermes' ``transform_tool_result`` hook: the call goes into the session as soon as the tool
-        returns, so the live session checks it mid-turn, and any thought already back rides on this result. Never
-        waits for a check: a thought that is not back yet reaches the agent on a later tool result."""
+        """A tool result of this provider's chat, from Hermes' ``transform_tool_result`` hook
+        (``_on_tool_result``): the call goes into the session as soon as the tool returns, so the live
+        session checks it mid-turn, and any thought already back rides on this result. Never waits for a
+        check: a thought that is not back yet reaches the agent on a later tool result."""
         link = self._session() if self._thoughts and self._turn_started else None
         if link is None or not tool_call_id:
             return None
@@ -2922,7 +2959,10 @@ class HindsightMemoryProvider(MemoryProvider):
             # still reaches the session with the turn's end.
             link.append(
                 _stamped(
-                    _clean_messages(tool_call_messages(self._session_turn, tool_call_id, tool_name, args, result))
+                    _clean_messages(
+                        tool_call_messages(self._turn_label(), tool_call_id, tool_name, args, result),
+                        tool_outputs=self._retain_tool_outputs,
+                    )
                 ),
                 timeout=_TOOL_RESULT_SEND_TIMEOUT_S,
             )
@@ -3060,7 +3100,14 @@ class HindsightMemoryProvider(MemoryProvider):
         )
 
     def _make_turn_retain_job(
-        self, turns: list[str], *, document_id: str, update_mode: str | None, label: str, track_ops: bool = True
+        self,
+        turns: list[str],
+        *,
+        document_id: str,
+        update_mode: str | None,
+        label: str,
+        track_ops: bool = True,
+        bank_ids: list[str] | None = None,
     ) -> _PendingRetain:
         """The retain shipping *turns* as one document. Inputs are snapshotted NOW: the
         writer runs after later sync_turn() calls mutate _session_turns/_turn_index/_session_id."""
@@ -3081,7 +3128,7 @@ class HindsightMemoryProvider(MemoryProvider):
             # Every run on the task appends here under a new session: a per-session tag would
             # change the document's tags each run and re-consolidate all of it. The task's is stable.
             lineage = (("kanban", self._kanban_task()),)
-        bank_ids = list(self._write_bank_ids)
+        bank_ids = list(self._write_bank_ids if bank_ids is None else bank_ids)
         return _PendingRetain(
             item=self._build_retain_kwargs(
                 content,
@@ -3190,6 +3237,7 @@ class HindsightMemoryProvider(MemoryProvider):
         ]
         bot_label = _bot_label(turn_author)
         if not self._shutting_down.is_set() and self._sync_session_turn(transcript, bot_label):
+            self._retain_turn_to_extra_banks(transcript, bot_label)
             return
         turn = _clean_turn(turn_messages(transcript, 0), bot_label)
         why = (
@@ -3251,6 +3299,24 @@ class HindsightMemoryProvider(MemoryProvider):
             # retain and must keep every turn.
             self._session_turns.clear()
             self._last_retained_turn_count = 0
+
+    def _retain_turn_to_extra_banks(self, transcript: list[dict[str, Any]], bot_label: str | None) -> None:
+        """The live session saves the turn into the primary bank only. The other write banks
+        (``mirror_to_own_bank``, ``additional_banks``) get it as before, one retain per turn appended to
+        the session's document. Not buffered: the buffer is flushed to every bank, the primary included."""
+        extra = [bank for bank in self._write_bank_ids if bank != self._bank_id]
+        if not extra or not self._auto_retain:
+            return
+        turn = _clean_turn(turn_messages(transcript, 0), bot_label)
+        if turn.skipped:
+            return
+        document_id, update_mode = self._resolve_retain_target(self._document_id)
+        turns = [json.dumps(self._build_turn_messages(turn.messages, bot_label), ensure_ascii=False)]
+        self._enqueue_retain(
+            self._make_turn_retain_job(
+                turns, document_id=document_id, update_mode=update_mode, label="retain", bank_ids=extra
+            )
+        )
 
     def on_memory_write(self, action: str, target: str, content: str, metadata: Dict[str, Any] | None = None) -> None:
         """Retain built-in memory adds and replaces (``target``: memory | user) on the writer
@@ -3563,6 +3629,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._session_context_block = None
         # The new Hermes session is a new Hindsight session; the old one goes idle and saves itself.
         self._session_link, self._session_turn, self._turn_started = None, 0, False
+        self._session_run = uuid.uuid4().hex[:8]  # switching back to an earlier session must not reuse its ids
         self._sent_calls = set()
         logger.debug(
             "Hindsight on_session_switch: new_session=%s parent=%s reset=%s doc=%s",
@@ -3587,7 +3654,9 @@ class HindsightMemoryProvider(MemoryProvider):
             raise RuntimeError("Hindsight cannot write from this run, so it cannot checkpoint")
         # default=str: an odd value in a message (a multimodal part object) must not raise here, or
         # Hermes would refuse every compression of this conversation for a reason no retry can fix.
-        content = json.dumps(_clean_messages(messages), ensure_ascii=False, default=str)
+        content = json.dumps(
+            _clean_messages(messages, tool_outputs=self._retain_tool_outputs), ensure_ascii=False, default=str
+        )
         # Same messages -> same document: a retried compaction overwrites, it doesn't duplicate.
         document_id = f"{self._session_id}-checkpoint-{uuid.uuid5(uuid.NAMESPACE_OID, content).hex[:16]}"
         item = self._build_retain_kwargs(
@@ -3720,6 +3789,9 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def shutdown(self) -> None:
         logger.debug("Hindsight shutdown: stopping writer + waiting for background threads")
+        # A chat that ended mid-turn must not keep claiming tool results for its session id.
+        with _live_providers_lock:
+            _live_providers.discard(self)
         # Ship turns still waiting for the retain_every_n_turns cadence. Skipped on a
         # cadence boundary: overwrite mode keeps every turn buffered, all already sent.
         if self._turn_counter % self._retain_every_n_turns:
@@ -3758,10 +3830,30 @@ class HindsightMemoryProvider(MemoryProvider):
 # provider on a dead loop, which surfaces as the "Unclosed client session" / "Unclosed connector" warnings
 # reported in #11923. The loop runs on a daemon thread and is reclaimed on process exit; per-session cleanup
 # happens via self._client.aclose() above.
+
+
+# Every provider in the process. The gateway runs one per chat, but Hermes keeps one
+# transform_tool_result hook per plugin, so the hook picks the provider by session (#7790). Before, the hook
+# was the bound method of the provider loaded last, so one chat's tool calls went into another's session.
+# Weak, so a chat's provider still goes away with its agent; locked, since chats add theirs from their threads.
+_live_providers: "weakref.WeakSet[HindsightMemoryProvider]" = weakref.WeakSet()
+_live_providers_lock = threading.Lock()
+
+
+def _on_tool_result(*args: Any, session_id: str = "", **kwargs: Any) -> str | None:
+    """Hermes' ``transform_tool_result`` hook: hands the call to the provider whose turn it is in. A call
+    no provider claims (two chats share the session, or an older Hermes names none while several turns
+    run) goes nowhere: it still reaches its own session with the turn's end."""
+    sid = str(session_id or "").strip()
+    with _live_providers_lock:
+        live = list(_live_providers)
+    running = [p for p in live if p._turn_started and (not sid or p._session_id == sid)]
+    return running[0].on_tool_result(*args, **kwargs) if len(running) == 1 else None
+
+
 def register(ctx) -> None:
     """Register Hindsight as a memory provider plugin."""
-    provider = HindsightMemoryProvider()
-    ctx.register_memory_provider(provider)
+    ctx.register_memory_provider(HindsightMemoryProvider())
     # Thoughts from the live session reach the agent on tool results, mid-turn. Older Hermes: no hooks.
     if hasattr(ctx, "register_hook"):
-        ctx.register_hook("transform_tool_result", provider.on_tool_result)
+        ctx.register_hook("transform_tool_result", _on_tool_result)

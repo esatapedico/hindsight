@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
+from hermes_cli.urllib_security import open_credentialed_url
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
@@ -121,7 +122,8 @@ class SessionLink:
         if self._api_key:
             req.add_header("Authorization", f"Bearer {self._api_key}")
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout if timeout is None else timeout) as resp:
+            # Hermes' opener: a redirect to another host does not get the Authorization header (the API key).
+            with open_credentialed_url(req, timeout=self._timeout if timeout is None else timeout) as resp:
                 reply = _AppendReply.model_validate_json(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
             if e.code in (404, 405):
@@ -188,7 +190,7 @@ def thoughts_block(thoughts: list[SessionThought]) -> str:
     return "\n".join(lines)
 
 
-def tool_call_messages(turn: int, call_id: str, name: str, args: Any, result: Any) -> list[dict[str, Any]]:
+def tool_call_messages(turn: int | str, call_id: str, name: str, args: Any, result: Any) -> list[dict[str, Any]]:
     """One tool call and its result, sent as soon as the tool returns so the live session sees it mid-turn."""
     return [
         {
@@ -202,7 +204,7 @@ def tool_call_messages(turn: int, call_id: str, name: str, args: Any, result: An
 
 
 def turn_messages(
-    messages: list[dict[str, Any]], turn: int, sent_calls: set[str] = frozenset()
+    messages: list[dict[str, Any]], turn: int | str, sent_calls: set[str] = frozenset()
 ) -> list[dict[str, Any]]:
     """This turn's messages (from its user message on), each with an id derived from the turn and its
     place in it: sending a turn twice stores it once, and the user message gets the same id the turn
